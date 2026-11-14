@@ -15,7 +15,7 @@ export interface LLMClient {
 }
 
 const GEMINI_MODEL = "gemini-4-argon";
-const CLAUDE_MODEL = "claude-fable-5-1";
+const CLAUDE_MODEL = "claude-fable-5-2";
 const GROK_MODEL = "grok-4.7";
 const GPT_MODEL = "gpt-6-astra";
 
