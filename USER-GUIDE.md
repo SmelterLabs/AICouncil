@@ -111,7 +111,20 @@ Round 1, critique, and synthesis can search the web. The premortem does not.
 
 ## Cost
 
-Each member calls that provider's API with an API key. Usage is metered on the API account (per token, plus search fees). A ChatGPT, Claude, Gemini, or Grok chat subscription is not what these debates run on.
+Each member calls that provider's API with an API key. Usage is metered on the API account (per token, plus search fees). A ChatGPT, Claude, Gemini, or Grok chat allowance is not what these debates spend.
+
+A paid plan can cover part of that API bill only after you claim its API credit onto the same account as the key. The calls are still metered, and a used-up credit does not fall back onto the chat plan.
+
+| Plan | API credit it can add |
+|---|---|
+| ChatGPT Plus | None |
+| ChatGPT Pro | $100, $200, or $500 a month, matching the tier |
+| ChatGPT Business | $20 or $100 per paid seat, capped at $500 a workspace |
+| Claude Pro | None |
+| Claude Max / Ultra | $100 / $200 a month |
+| Claude Team | Up to $500 a month |
+| Google AI Pro / Ultra | $10 a month, or $40 / $100 on Ultra |
+| X / Grok plan | API access only. Tokens are prepaid credits or an invoice, not the weekly Grok and Cursor pool |
 
 Costs depend on the current models. Per-round and total session costs on the web page are token estimates. They do not include search-tool fees.
 

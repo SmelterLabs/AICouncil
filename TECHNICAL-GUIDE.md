@@ -97,7 +97,16 @@ Factory function `createLLMClient(member)` returns the appropriate client. Model
 
 Round 1, Round 2, and synthesis attach each provider's web search tool. The premortem call passes `search: false`, because that prompt forbids search and an attached tool was making models search and draft the answer anyway. Grok and GPT both use the `openai` npm package (xAI's API is OpenAI-compatible).
 
-Billing is the provider API account behind each key (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`, `OPENAI_API_KEY`), metered per token. A ChatGPT, Claude, Gemini, or Grok consumer subscription is a different product and is not what these calls use.
+Billing is the provider API account behind each key (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`, `OPENAI_API_KEY`), metered per token. The chat allowances in the Gemini app, claude.ai, ChatGPT, and the shared Grok and Cursor weekly pool are separate products. This server cannot draw from them, and there is no code path that switches a debate onto those pools.
+
+A paid plan can offset the API bill only as a credit claimed onto the same API account that owns the key. Calls stay metered. When the credit is gone, the API uses purchased credit or stops. It does not charge the chat plan. Whether a credit has been claimed is visible only in that provider's billing settings, not in this repo. Checked 2026-12-01:
+
+| Member | Subscription credit that can pay the API key |
+|---|---|
+| GPT | ChatGPT Pro: $100, $200, or $500 a month, matching the tier, after linking the organization that owns `OPENAI_API_KEY`. Plus includes none. Business is $20 or $100 per paid seat, pooled and capped at $500 a workspace. |
+| Claude | Pro includes none. Max is $100 a month, Ultra $200, Team up to $500, after linking the Console organization that owns `ANTHROPIC_API_KEY`. |
+| Gemini | Google AI Pro includes $10 a month of claimable Cloud credit, Ultra $40 or $100, applicable to `GEMINI_API_KEY`. Neon has no free API tier. The Neon allowance inside the Gemini app does not cover this server. |
+| Grok | A paid X plan includes API access. Token charges come from prepaid console credits or a monthly invoice. They are not taken from the Grok and Cursor weekly pool. |
 
 ### Token/Cost Tracking
 
