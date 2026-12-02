@@ -1,6 +1,6 @@
 # AI Council — User Guide
 
-> ⚠️ **Partially stale — this project is not actively maintained.** The debate-flow description below predates the 2026-05-26 redesign (which added a private premortem round, anonymized critiques, chairman recusal from the debate, and a confidence-dispersion diagnostic posted to Discord), and the member/model/pricing details are unmaintained. **CLAUDE.md is the current reference** for how debates actually run. **Also stale: the "From Discord" `!council` method below is retired — the ChemAI bot was deleted 2026-08-22.**
+> ⚠️ **Partially stale.** The debate-flow description below predates the 2026-05-26 redesign (private premortem, anonymized critiques, chairman recusal, confidence-dispersion diagnostic posted to Discord). **CLAUDE.md is the current reference** for how debates run and which models they use (refreshed 2026-12-01: Gemini 4 Neon, Claude Fable 5.2, Grok 4.7, GPT-6.2 Astra). **Also stale: the "From Discord" `!council` method below is retired — the ChemAI bot was deleted 2026-08-22.**
 
 AI Council is a structured debate engine. Ask a question, and 4 AI models (Gemini, Claude, Grok, GPT) independently answer it, critique each other's positions, and produce a synthesized final answer.
 

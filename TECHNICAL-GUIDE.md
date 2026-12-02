@@ -1,6 +1,6 @@
 # AI Council — Technical Guide
 
-> ⚠️ **Not actively maintained.** The model IDs below were refreshed in the code on 2026-10-08 (commit 42a2ca0, "Council models to current generation"); the current IDs come from the later commits 465b8ab (Claude Fable 5.1) and 49ae996 (Gemini 4 Argon, 2026-10-30); the rest of the project is still not actively maintained. These commits were pushed to origin/master (the public GitHub repo) 2026-10-30; Casey kept it 2026-11-06; deployed runtime models unverified (Railway and Trigger.dev deploy on push to master, but nobody has checked the live deploy). `src/lib/llm-client.ts` is the source of truth for model IDs; apart from the Gemini rates noted under Models, per-model rates are not recorded here.
+Model IDs were re-checked against provider docs on 2026-12-01. `src/lib/llm-client.ts` is the source of truth. Production runs these IDs only after the commit is on `master`; Railway and Trigger.dev both deploy from that branch, and this guide does not claim a live deploy was verified. Short-context rates are in CLAUDE.md → Cost and in `web/session.html`.
 
 ## Quick Start
 
@@ -89,24 +89,22 @@ interface LLMClient {
 }
 ```
 
-Factory function `createLLMClient(member)` returns the appropriate client. Models:
-- Gemini: `gemini-4-argon` (since 2026-10-30) — uses `@google/genai` SDK (v1.x) with Google Search grounding (`googleSearch` tool). Gemini 4 Argon is Google's flagship stable reasoning model (October 2026), matching the flagship tier of the other members. It is paid-tier only (no free tier): $2/$10 per 1M input/output through 2026-11-30, then $4/$20.
-- Claude: `claude-fable-5-2` — `max_tokens` 16000, with web search (`web_search_20260209` server tool)
-- Grok: `grok-4.7` — xAI API via `openai` SDK with `baseURL: "https://api.x.ai/v1"`, Responses API with `web_search` tool
-- GPT: `gpt-6-astra` — OpenAI API via `openai` SDK, Responses API with `web_search_preview` tool
-
-(These are the IDs in the code as of 2026-10-30, commit 49ae996; `src/lib/llm-client.ts` is the source of truth. See the banner at the top for the deployment caveat.)
+Factory function `createLLMClient(member)` returns the appropriate client. Models, verified 2026-12-01:
+- Gemini: `gemini-4-neon` — `@google/genai` SDK (v1.x) with Google Search grounding (`googleSearch` tool). Paid tier only, $3/$15 per 1M input/output. Thinking tokens are billed as output; `thoughtsTokenCount` is added to `candidatesTokenCount` before storing `output_tokens`. Replaced `gemini-4-argon`.
+- Claude: `claude-fable-5-2` — still the latest public flagship. `max_tokens` 16000, web search (`web_search_20260209` server tool). `web_search_20260318` exists and adds response-inclusion control this client does not use, so the older tool version stays.
+- Grok: `grok-4.7` — still the latest flagship. xAI API via `openai` SDK with `baseURL: "https://api.x.ai/v1"`, Responses API with `web_search` tool.
+- GPT: `gpt-6.2-astra` — OpenAI Responses API with `web_search` (migrated off `web_search_preview` with the model change). Each call is a single turn, so the system prompt stays in top-level `instructions`, which GPT-6.2 treats as guidance for the current request.
 
 All models have real-time web search always enabled. The models decide when to actually search based on the question — no manual toggling needed. Grok and GPT both use the `openai` npm package (xAI's API is OpenAI-compatible).
 
 ### Token/Cost Tracking
 
 Each LLM call captures `input_tokens` and `output_tokens` from the SDK response, stored in `council_rounds`. Token extraction per SDK:
-- Gemini: `result.usageMetadata.promptTokenCount` / `candidatesTokenCount`
+- Gemini: `result.usageMetadata.promptTokenCount` / `candidatesTokenCount + thoughtsTokenCount`
 - Claude: `message.usage.input_tokens` / `output_tokens`
 - Grok/GPT: `response.usage.input_tokens` / `output_tokens` (OpenAI Responses API format)
 
-Cost estimation is client-side only (in `web/session.html`), not stored in DB. Apart from the Gemini rates noted under Models above (dated: they step up 2026-12-01), per-model rates are not recorded in this guide; read them from `web/session.html` or the providers' pricing pages.
+Cost estimation is client-side only (in `web/session.html`), not stored in DB. Current short-context rates are also listed in CLAUDE.md → Cost. The page does not add search-tool fees or long-context surcharges. Historical model IDs keep the rates they were entered with; `gemini-4-argon` rows are estimated at the pre-2026-12-01 launch price ($2/$10), not the $4/$20 rate that started that day.
 
 ### Langfuse Observability
 
@@ -295,9 +293,9 @@ The backend already supports the `members` array in `POST /council`. The slash c
 ## Gotchas
 
 - **Gemini SDK**: Uses `@google/genai` (v1.x), NOT the legacy `@google/generative-ai` (v0.x). New SDK API: `ai.models.generateContent({ model, contents, config: { systemInstruction, tools } })`, response text via `result.text` (property, not method). **Important:** The new SDK defaults to 5 retry attempts with exponential backoff on 503s — configure `httpOptions: { timeout, retryOptions: { attempts: 2 } }` to avoid burning through the Trigger.dev maxDuration on transient 503 errors.
-- **Gemini model**: The code uses `gemini-4-argon` (since 2026-10-30, commit 49ae996), a stable paid-tier-only model. History: it was switched from `gemini-3.1-pro-preview` to `gemini-2.5-pro` (GA) because the 3.1 preview had extended 503 outages (24+ hours) in March 2026, went back to the 3.1 preview on 2026-10-08 (42a2ca0), then moved to Gemini 3.8 Flash (465b8ab) and Argon. The retry-limit setting above (`retryOptions: { attempts: 2 }`) still matters; if 503s return, fall back to another GA model.
+- **Gemini model**: The code uses `gemini-4-neon` (since 2026-12-01), a stable paid-tier-only model. History: `gemini-3.1-pro-preview` → `gemini-2.5-pro` after extended 503s in March 2026 → back to the 3.1 preview (42a2ca0, 2026-10-08) → Gemini 3.8 Flash (465b8ab) → Argon (49ae996, 2026-10-30) → Neon. The retry-limit setting above (`retryOptions: { attempts: 2 }`) still matters; if 503s return, fall back to another GA model (`gemini-4-hydrogen` for everyday work, `gemini-4-carbon` if Neon itself is the outage).
 - `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` must be set in BOTH `.env` (Express/Railway) AND Trigger.dev dashboard — both environments need database access
 - Discord threads have a 100-char name limit — `createThread()` truncates automatically
-- The orchestrator writes to Supabase after each round, but if a DB write fails the debate continues — the database is for history, not orchestration state
+- The orchestrator writes to Supabase after each round. A failed write throws and fails the session. The database is history, not a resume log: a retried `council-orchestrate` run starts from the premortem again and can hit the unique `(session_id, round_number, member)` constraint. `maxDuration` is 300 seconds.
 - Synthesizer rotation (pre-2026-05-26): the original implementation used `Date.now() % members.length` — effectively random. Replaced 2026-05-26 by rotation-with-recusal (lowest past synthesizer count wins; chairman recused from debating in ≥3-member councils). See CLAUDE.md → Key Patterns.
 - All db functions are async — always `await` them

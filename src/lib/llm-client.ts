@@ -14,10 +14,14 @@ export interface LLMClient {
   generate(prompt: string, systemInstruction: string): Promise<LLMResponse>;
 }
 
-const GEMINI_MODEL = "gemini-4-argon";
+// Verified against provider docs 2026-12-01.
+// Gemini 4 Neon is the requested flagship (GA 2026-11-18). Claude Fable 5.2
+// and Grok 4.7 were already the current flagships. GPT-6.2 Astra replaced
+// GPT-6 Astra on 2026-11-17.
+const GEMINI_MODEL = "gemini-4-neon";
 const CLAUDE_MODEL = "claude-fable-5-2";
 const GROK_MODEL = "grok-4.7";
-const GPT_MODEL = "gpt-6-astra";
+const GPT_MODEL = "gpt-6.2-astra";
 
 function createGeminiClient(): LLMClient {
   const ai = new GoogleGenAI({
@@ -40,11 +44,20 @@ function createGeminiClient(): LLMClient {
       });
       const response = result.text ?? "";
       const usage = result.usageMetadata;
+      // Neon bills thinking tokens at the output rate. The SDK reports them
+      // separately from candidate tokens, so both have to be stored or the
+      // session page underprices every Gemini call.
+      const candidates = usage?.candidatesTokenCount;
+      const thoughts = usage?.thoughtsTokenCount;
+      const outputTokens =
+        candidates == null && thoughts == null
+          ? undefined
+          : (candidates ?? 0) + (thoughts ?? 0);
       return {
         response,
         modelId: GEMINI_MODEL,
         inputTokens: usage?.promptTokenCount,
-        outputTokens: usage?.candidatesTokenCount,
+        outputTokens,
       };
     },
   };
@@ -113,7 +126,9 @@ function createGptClient(): LLMClient {
         model: GPT_MODEL,
         instructions: systemInstruction,
         input: prompt,
-        tools: [{ type: "web_search_preview" }],
+        // Current Responses tool. web_search_preview still works but lacks the
+        // newer search controls (filters, external_web_access).
+        tools: [{ type: "web_search" }],
       });
       return {
         response: response.output_text,

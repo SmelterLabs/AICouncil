@@ -307,8 +307,8 @@ Each LLM council member is a separate Discord bot with its own token, username, 
 - **No personas** — LLMs use their natural reasoning style. The system prompt focuses on assertion discipline (admit uncertainty, cite sources, mark guesses as guesses), not character overlays. Cross-vendor diversity is the diversity source.
 - **Batch responses only** — No streaming. Each LLM call returns a complete response. Discord posts happen after each round completes.
 - **Message splitting** — Discord caps at 2000 chars. Split long responses at newline boundaries.
-- **DB writes after each round** — The orchestrator writes to Supabase after each round. If a write fails, the debate continues. The database is for history, not orchestration state.
-- **Chairman selection — rotation with recusal** — At the start of each debate, the orchestrator queries past completed sessions and picks the member with the lowest synthesizer count as chairman (random tie-break). For ≥3-member councils the chairman is **recused from the debate** — they only see the debate at synthesis time. The synthesizer field is written to `council_sessions` immediately at chairman selection (not at end), so rotation counts stay clean even if synthesis fails.
+- **DB writes after each round** — The orchestrator writes to Supabase after each round. A failed write throws and fails the debate; there is no continue-on-write-failure path. The database is history, not a resume log: a Trigger.dev retry starts the debate over and can collide with the `(session_id, round_number, member)` unique key.
+- **Chairman selection — rotation with recusal** — At the start of each debate, the orchestrator queries past **completed** sessions and picks the member with the lowest synthesizer count as chairman (random tie-break). For ≥3-member councils the chairman is **recused from the debate** — they only see the debate at synthesis time. The synthesizer field is written immediately at selection so a failed run is still observable, but `getChairmanCounts` ignores anything that is not `completed`, so a failed synthesis does not advance the rotation.
 - **Anonymized peer review** — Round 2 prompts label peer answers as "Response A / B / C" with a per-reviewer-randomized mapping. Mappings are kept in orchestrator memory and annotated onto each critique when passed to the chairman so the chairman can decode the letter references. Identity anonymization is from arxiv 2510.07517 (96% identity-bias reduction).
 - **Premortem round** — Before Round 1, each debater independently writes 3 specific ways their eventual answer could be wrong. Output is private (not shared with peers) and folds back into that debater's own Round 1 prompt. Stored as round 0 in the DB for inspection. Klein's premortem research: doubles risks identified.
 - **Forced web search on Round 1** — Round 1 prompt explicitly instructs each debater to search the web for factual claims before answering. Closes the asymmetric-grounding gap where some models would search heavily and others would answer from training data alone.
@@ -319,14 +319,14 @@ Each LLM council member is a separate Discord bot with its own token, username, 
 
 ## Models
 
-> ⚠️ **Not actively maintained.** The model IDs below were refreshed in the code on 2026-10-08 (commit 42a2ca0, "Council models to current generation"), then 465b8ab (Claude Fable 5.1) and 49ae996 (Gemini 4 Argon, 2026-10-30); the rest of the project is still not actively maintained. These commits were pushed to origin/master (the public GitHub repo) 2026-10-30; Casey kept it 2026-11-06; deployed runtime models unverified (Railway and Trigger.dev deploy on push to master, but nobody has checked the live deploy). `src/lib/llm-client.ts` is the source of truth for model IDs; if reviving, check the provider docs linked below.
+Verified against provider docs on 2026-12-01. `src/lib/llm-client.ts` is the source of truth. These IDs take effect when this commit is on `master` (Railway and Trigger.dev both deploy from that branch). Until then, production still runs whatever `master` last shipped.
 
-| Member | Model ID (in the code, `src/lib/llm-client.ts`) | Notes |
+| Member | Model ID | Notes |
 |---|---|---|
-| Gemini | `gemini-4-argon` | Google AI SDK. Google Search grounding. |
-| Claude | `claude-fable-5-2` | Anthropic SDK. Web search server tool (`web_search_20260209`), `max_tokens` 16000. |
-| Grok | `grok-4.7` | xAI API via `openai` SDK (`baseURL: "https://api.x.ai/v1"`). Responses API web search. |
-| GPT | `gpt-6-astra` | OpenAI SDK. Responses API web search. |
+| Gemini | `gemini-4-neon` | Google AI SDK. Google Search grounding. Replaced `gemini-4-argon` (GA 2026-11-18). Paid tier only. Thinking tokens are added into `output_tokens`. |
+| Claude | `claude-fable-5-2` | Already the latest public flagship (released 2026-11-09). Anthropic SDK. Web search server tool (`web_search_20260209`), `max_tokens` 16000. Opus 5.5 is the cheaper default; Fable stays because the council wants the hard-reasoning model. |
+| Grok | `grok-4.7` | Already the latest flagship (docs checked 2026-12-01). xAI API via `openai` SDK (`baseURL: "https://api.x.ai/v1"`). Responses API `web_search`. |
+| GPT | `gpt-6.2-astra` | Replaced `gpt-6-astra` (released 2026-11-17). OpenAI SDK. Responses API `web_search` (was `web_search_preview`). |
 
 All models have real-time web search enabled. Grok and GPT both use the `openai` npm package — xAI's API is OpenAI-compatible.
 
@@ -334,8 +334,18 @@ All models have real-time web search enabled. Grok and GPT both use the `openai`
 
 ## Cost
 
-- Per-model rates are not recorded here: the models changed 2026-10-08, so the old per-token rates and the ~$0.10-0.30 per-debate figure no longer apply. Check each provider's pricing page for current rates.
-- Token usage tracked per round in `council_rounds.input_tokens` / `output_tokens`. Cost estimated client-side in the web frontend.
+Standard short-context rates per 1M tokens, checked 2026-12-01. The session page uses these same numbers and does not bill search-tool calls or long-context surcharges.
+
+| Model | Input | Output |
+|---|---|---|
+| `gemini-4-neon` | $3.00 | $15.00 (includes thinking) |
+| `claude-fable-5-2` | $8.00 | $40.00 |
+| `grok-4.7` | $2.00 | $6.00 (doubles above 200k input) |
+| `gpt-6.2-astra` | $8.00 | $40.00 (above 272k input: input doubles, output is 1.5×) |
+
+- Gemini Search grounding: 5,000 requests/month free (shared across Gemini 3 and newer), then $14 per 1,000, capped at 1,500/day.
+- OpenAI web search: $10 per 1,000 calls, plus retrieved tokens at model rates.
+- Token usage tracked per round in `council_rounds.input_tokens` / `output_tokens`. Cost estimated client-side in the web frontend. Older model IDs keep their historical rates in `web/session.html`.
 
 ## Conventions
 
