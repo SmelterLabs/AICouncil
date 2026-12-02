@@ -1,0 +1,27 @@
+# AI Council on Forge. Installed as /etc/systemd/system/aicouncil.service by deploy/deploy.sh.
+# Runs as its own unprivileged user so a member CLI can read nothing but the Council's own home.
+[Unit]
+Description=AI Council debate service (four subscription CLIs, tailnet only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=aicouncil
+Group=aicouncil
+WorkingDirectory=/home/aicouncil/app
+# Supabase, Discord bot tokens, Langfuse and PORT. Root-only; the service strips these
+# from the environment it gives the member CLIs.
+EnvironmentFile=/etc/aicouncil.env
+Environment=HOME=/home/aicouncil
+Environment=PATH=/home/aicouncil/tools/node/bin:/home/aicouncil/tools/node_modules/.bin:/home/aicouncil/tools/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/home/aicouncil/tools/node/bin/node dist/server.js
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/home/aicouncil
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

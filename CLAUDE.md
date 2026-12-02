@@ -2,7 +2,9 @@
 
 ## What This Is
 
-A structured debate engine where multiple LLMs independently answer a question, critique each other's positions across multiple rounds, and produce a synthesized final answer highlighting agreement and dissent. Built with TypeScript, Express, Trigger.dev v4, Supabase (Postgres), and multiple LLM APIs.
+> **Cutover in progress (2026-12-02).** This file describes the Forge build on branch `forge-subscription`: one service on Forge, members on subscription CLIs. Until the four CLIs are signed in on Forge and `/council` is repointed, the live `/council` still uses the old Railway + Trigger.dev deployment from `master`. Remaining steps: TECHNICAL-GUIDE → Cutover checklist.
+
+A structured debate engine where multiple LLMs independently answer a question, critique each other's positions across multiple rounds, and produce a synthesized final answer highlighting agreement and dissent. Built with TypeScript, Express and Supabase (Postgres); each member is called through its vendor's subscription command-line agent, not a metered API.
 
 **4 LLMs:** Gemini, Claude, Grok, GPT.
 
@@ -15,7 +17,7 @@ AI Council is a **standalone project** — it was a sibling to the ChemAI Discor
 - **Discord trigger is RETIRED (2026-08-22)** — `!council <question>` used to live in ChemAI's bot.ts as a ~10-line thin trigger calling this project's REST API; the bot no longer exists. Slash command, web UI, and direct `curl` remain the live triggers. All debate logic lives here.
 - **Council bots post results** — This project manages its own Discord bot accounts (one per LLM member) that post debate rounds directly to `#ai-council` as distinct users with separate names/avatars.
 - **Shared Supabase project** — production uses `fkaawrrlhxcmzhhvgdmf`, which the older qualifier app also reads (TECHNICAL-GUIDE → Supabase). Recovery or key rotation there affects both apps.
-- **Trigger.dev task per LLM call** — each LLM call is a Trigger.dev task for observability, retry handling, and logging. (This pattern was inherited from the ChemAI Discord Bot, which no longer exists to compare against.)
+- **No Trigger.dev, no Railway (since 2026-12-02)** — the debate runs inside the one service on Forge. Each member call is one headless run of a subscription CLI.
 
 ## Architecture
 
@@ -23,22 +25,14 @@ AI Council is a **standalone project** — it was a sibling to the ChemAI Discor
 Discord (#ai-council)
     ↑ posts results (4 bot accounts)
     │
-REST API (Express, Railway)
-    ├── POST /council       → starts debate
+aicouncil.service on Forge (Express, tailnet only: https://forge.tail3b3988.ts.net:8449)
+    ├── POST /council       → starts debate (runs in this process)
     ├── GET  /council/:id   → get session
     ├── GET  /council       → list sessions
     └── GET  /health        → uptime check
     │
-    ▼
-Trigger.dev Tasks (cloud)
-    ├── council-orchestrate    → runs full debate flow
-    ├── council-call-gemini    → single Gemini API call
-    ├── council-call-claude    → single Claude API call
-    ├── council-call-grok      → single Grok API call
-    ├── council-call-gpt       → single GPT API call
-    ├── council-synthesize     → final synthesis round
-    └── council-post-discord   → posts round results to Discord
-    │
+    ├── member calls: one headless CLI run each
+    │     claude → Claude Code   gpt → Codex   grok → Grok Build   gemini → Antigravity
     ▼
 Supabase (Postgres)
     ├── council_sessions   → debate metadata + synthesis
@@ -115,7 +109,7 @@ Post-synthesis: Confidence Dispersion Diagnostic
 - Say "based on my training data" rather than asserting as fact
 - Be useful, not "win" — concede when peers are right
 
-The current full system prompt is in `src/trigger/council/orchestrate.ts` as `DEBATE_SYSTEM`. The synthesizer's system prompt is separate (in `src/trigger/council/synthesize.ts` as `SYNTHESIS_SYSTEM`) and instructs the chairman to treat assertions skeptically and prefer flagging non-resolution over forcing a verdict.
+The current full system prompt is in `src/lib/debate.ts` as `DEBATE_SYSTEM`. The synthesizer's system prompt is separate (same file, `SYNTHESIS_SYSTEM`) and instructs the chairman to treat assertions skeptically and prefer flagging non-resolution over forcing a verdict.
 
 **Research backing:** The premortem, anonymization, chairman recusal, structured synthesis rubric, and dispersion diagnostic come from a research review documented at `c:/Users/casey/OneDrive/AI/Obsidian/Archive/council-improvements/findings.md`. Key citations: arxiv 2510.07517 (anonymization, 96% identity-bias reduction), arxiv 2508.01545 (Big-Muddy, 99.2% peer escalation without premortem), arxiv 2505.19184 (confidence escalates 72.9% → 83% across rounds), arxiv 2410.04663 (D3 chairman pattern), Karpathy's llm-council (anonymization + designated chairman pattern).
 
@@ -123,29 +117,23 @@ The current full system prompt is in `src/trigger/council/orchestrate.ts` as `DE
 
 ```
 src/
-├── server.ts                              # Express REST API (main entry point)
-├── lib/
-│   ├── db.ts                              # Supabase database client
-│   ├── llm-client.ts                      # Unified LLM interface + factory
-│   ├── types.ts                           # Shared TypeScript types
-│   └── discord.ts                         # Discord REST API helpers (post as bot)
-├── trigger/
-│   ├── lib/
-│   │   └── langfuse.ts                    # traceLLM wrapper (Langfuse SDK; no-op if LANGFUSE_SECRET_KEY unset)
-│   └── council/
-│       ├── orchestrate.ts                 # Full debate orchestrator (4 rounds: premortem + 3)
-│       ├── call-gemini.ts                 # Single Gemini API call task
-│       ├── call-claude.ts                 # Single Claude API call task
-│       ├── call-grok.ts                   # Single Grok API call task
-│       ├── call-gpt.ts                    # Single GPT API call task
-│       ├── synthesize.ts                  # Synthesis round task
-│       └── post-discord.ts               # Post round results to #ai-council
+├── server.ts                              # Express REST API (main entry point); starts debates in-process
+└── lib/
+    ├── debate.ts                          # The debate: 4 rounds, Discord posts, dispersion diagnostic
+    ├── llm-client.ts                      # generate(member, prompt, system): one headless CLI run
+    ├── db.ts                              # Supabase database client
+    ├── discord.ts                         # Discord REST API helpers (post as bot)
+    ├── langfuse.ts                        # traceLLM wrapper (no-op if LANGFUSE_SECRET_KEY unset)
+    └── types.ts                           # Shared TypeScript types
 web/                                       # Static frontend
 ├── index.html                             # Start debate + browse history
 ├── session.html                           # View single debate transcript
 └── style.css
-trigger.config.ts                          # Trigger.dev project config
-.github/workflows/deploy.yml              # Trigger.dev deploy on push to master
+deploy/
+├── aicouncil.service                      # systemd unit installed on Forge
+├── deploy.sh                              # copy working tree to Forge, build, restart
+├── check-isolation.ts                     # every member must refuse a shell command and a file read
+└── check-members.ts                       # one small call per member
 docs/
 └── eval-scoring-layer.md                  # Proposal (2026-04-04, status: Idea) — debate evaluation
                                            #   scoring layer. Not built; nothing else references it.
@@ -164,66 +152,44 @@ final report and PR, which list every changed file, not just the large changes.
 ## Development
 
 ```bash
-npm run dev          # Run Express API locally (tsx, loads .env)
-npm run trigger:dev  # Run Trigger.dev dev server (separate terminal)
+npm run dev          # Run the service locally (tsx, loads .env); debates run in this process
 npm run build        # TypeScript compile check (tsc)
 ```
 
-Both `npm run dev` AND `npm run trigger:dev` must run simultaneously during local development. The API server handles HTTP requests; the Trigger.dev worker executes LLM tasks.
+A local run uses the CLIs signed in on this PC and writes real rows to the production database; see TECHNICAL-GUIDE → Quick start.
 
 Always run `npm run build` to verify — NOT `npx tsc --noEmit` (that ignores `skipLibCheck` and fails on .d.ts files).
 
 ## Deployment
 
-Everything deploys on `git push` to `master`:
-- **Railway** — auto-deploys Express server (watches master branch). Runs `npm run build` then `npm start`.
-- **Trigger.dev** — GitHub Actions runs `npx trigger.dev@latest deploy` (uses `TRIGGER_ACCESS_TOKEN` secret, NOT `TRIGGER_SECRET_KEY`)
+`bash deploy/deploy.sh` from the repo root on the PC copies the working tree to Forge, builds it and restarts `aicouncil.service`. Nothing deploys on `git push` any more. A restart fails any debate in flight. Forge layout, the service user and the tailnet address are in TECHNICAL-GUIDE → Forge layout.
+
+Until the old Railway service is deleted it still auto-deploys `master`, and this code cannot run there: merge to `master` only after it is gone.
 
 ## Environment Variables
 
-**Local `.env`** (API server process):
+One set, read by the service: `/etc/aicouncil.env` on Forge (root-only, built from Bitwarden Secrets Manager), `.env` locally.
 
 | Variable | Purpose |
 |---|---|
-| `PORT` | Express server port (default: 3001) |
-| `TRIGGER_SECRET_KEY` | Trigger.dev project secret key (runtime task triggering) |
+| `PORT` | Express server port (3060 on Forge; default 3001) |
 | `SUPABASE_URL` | Supabase project URL |
 | `SUPABASE_SERVICE_ROLE_KEY` | Supabase service role key (server-side only) |
 | `GEMINI_BOT_TOKEN` | Discord bot token for Gemini council member |
 | `CLAUDE_BOT_TOKEN` | Discord bot token for Claude council member |
 | `GROK_BOT_TOKEN` | Discord bot token for Grok council member |
 | `GPT_BOT_TOKEN` | Discord bot token for GPT council member |
-| `COUNCIL_CHANNEL_ID` | Discord #ai-council channel ID |
+| `COUNCIL_CHANNEL_ID` | Discord #ai-council channel ID (unset = no Discord posts) |
 
-**Trigger.dev dashboard** (task runtime):
+Optional Langfuse vars (`LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_BASEURL`) — see TECHNICAL-GUIDE → Langfuse.
 
-| Variable | Purpose |
-|---|---|
-| `GEMINI_API_KEY` | Google Gemini API key |
-| `ANTHROPIC_API_KEY` | Anthropic Claude API key |
-| `XAI_API_KEY` | xAI (Grok) API key |
-| `OPENAI_API_KEY` | OpenAI (GPT) API key |
-| `SUPABASE_URL` | Supabase project URL |
-| `SUPABASE_SERVICE_ROLE_KEY` | Supabase service role key |
-| `GEMINI_BOT_TOKEN` | Discord bot token for Gemini member |
-| `CLAUDE_BOT_TOKEN` | Discord bot token for Claude member |
-| `GROK_BOT_TOKEN` | Discord bot token for Grok member |
-| `GPT_BOT_TOKEN` | Discord bot token for GPT member |
-| `COUNCIL_CHANNEL_ID` | Discord #ai-council channel ID |
-
-Optional Langfuse vars (`LANGFUSE_PUBLIC_KEY` / `LANGFUSE_SECRET_KEY` / `LANGFUSE_BASEURL`) — see TECHNICAL-GUIDE → Langfuse Observability.
-
-**GitHub Actions secret**: `TRIGGER_ACCESS_TOKEN` (PAT for deploy CLI)
-
-**Two distinct Trigger.dev credentials:**
-- `TRIGGER_SECRET_KEY` — project secret key. Goes in `.env` + Railway. Used at runtime to trigger tasks.
-- `TRIGGER_ACCESS_TOKEN` — Personal Access Token. Goes in GitHub Secrets only. Used by CI deploy. Never needed at runtime.
+There are no model API keys. Each member's access is the sign-in of its CLI under the `aicouncil` user on Forge. The service strips its own secrets from the environment it gives those CLIs.
 
 ## Database (Supabase)
 
-Cloud Postgres via Supabase free tier. Both the Express server (Railway) and Trigger.dev tasks (cloud) connect to the same database — no filesystem sharing needed.
+Cloud Postgres via Supabase free tier. The service on Forge is its only writer.
 
-**Why Supabase over SQLite:** The Express server and Trigger.dev worker run in separate cloud environments (Railway vs Trigger.dev cloud). Local SQLite would only be accessible from one environment. Supabase provides a shared Postgres database both can reach.
+**Why still Supabase:** it holds the whole debate history and the older qualifier app reads the same project. With one service on one machine a local database would now work too; nothing has been migrated.
 
 ### Tables
 
@@ -295,15 +261,15 @@ Each LLM council member is a separate Discord bot with its own token, username, 
 | Grok | Grok (Council) | `GROK_BOT_TOKEN` |
 | GPT | GPT (Council) | `GPT_BOT_TOKEN` |
 
-**How posting works:** The `council-post-discord` Trigger.dev task uses Discord REST API (fetch + bot token) to post as the appropriate bot. No discord.js needed — tasks are short-lived, no WebSocket required.
+**How posting works:** `postDiscord` in `src/lib/debate.ts` uses the Discord REST API (fetch + bot token) to post as the appropriate bot. No discord.js and no WebSocket. A failed post is logged and the debate continues.
 
 **Thread pattern:** Round 1 answers create a new thread in `#ai-council` with the question as title. Round 2 and synthesis post as replies in that thread.
 
 ## Key Patterns
 
-- **LLM client interface** — `llm-client.ts` exports a unified interface: `generate(prompt, systemInstruction) → response`. Each LLM has a factory function. Adding Phase 2 LLMs = adding a new case.
-- **One task per LLM call** — Each invocation is a separate Trigger.dev task (`call-gemini`, `call-claude`, `call-grok`, `call-gpt`). Per-call observability, independent retry, isolated failure.
-- **Orchestrator pattern** — `council-orchestrate` coordinates the full debate using `batch.triggerByTaskAndWait()` for parallel rounds (premortem, Round 1, Round 2) and `tasks.triggerAndWait()` for the single synthesis call. Sequential by round, parallel within each round.
+- **LLM client interface** — `llm-client.ts` exports one function: `generate(member, prompt, systemInstruction) → response`. Each member is one `case` that runs that vendor's CLI headless in an empty temp folder and parses its output.
+- **Members are coding agents, so they are caged** — every CLI is started with its shell, file and MCP tools removed (flags differ per CLI; Gemini's are deny rules plus an after-the-fact audit of its event stream). Run `deploy/check-isolation.ts` after any CLI upgrade. Details and the one weak spot: TECHNICAL-GUIDE → Member isolation.
+- **Debate runs in the service process** — `runDebate` in `src/lib/debate.ts`. Sequential by round, parallel within each round (`Promise.all`). No queue and no retry: a restart fails any debate in flight, and the service marks those failed at startup.
 - **No personas** — LLMs use their natural reasoning style. The system prompt focuses on assertion discipline (admit uncertainty, cite sources, mark guesses as guesses), not character overlays. Cross-vendor diversity is the diversity source.
 - **Batch responses only** — No streaming. Each LLM call returns a complete response. Discord posts happen after each round completes.
 - **Message splitting** — Discord caps at 2000 chars. Split long responses at newline boundaries.
@@ -313,40 +279,40 @@ Each LLM council member is a separate Discord bot with its own token, username, 
 - **Premortem round** — Before Round 1, each debater independently writes 3 specific ways their eventual answer could be wrong. Output is private (not shared with peers) and folds back into that debater's own Round 1 prompt. Stored as round 0 in the DB for inspection. Klein's premortem research: doubles risks identified.
 - **Forced web search on Round 1** — Round 1 prompt explicitly instructs each debater to search the web for factual claims before answering. Closes the asymmetric-grounding gap where some models would search heavily and others would answer from training data alone.
 - **Calibrated confidence + dispersion diagnostic** — Round 1 and Round 2 prompts require a `CONFIDENCE: <0-10>` line. The orchestrator parses these and stores them in `council_rounds.confidence`. After synthesis, the orchestrator computes mean + stddev across debaters for both rounds and posts a 🟢/🔴/🟡/⚪ flag to Discord (healthy / groupthink / mixed / insufficient data). Confidence levels themselves are noisy (LLM-stated confidence escalates 72.9% → 83% per arxiv 2505.19184); the diagnostic watches change in mean and dispersion, not absolute levels.
-- **Token/cost tracking** — Each LLM call captures `input_tokens` and `output_tokens` from the SDK response, stored in `council_rounds`. Cost estimation is client-side in the web frontend (not stored in DB).
+- **Token tracking** — Each call stores the CLI's reported `input_tokens` and `output_tokens` in `council_rounds`. These are whole agent-run totals, much larger than the old API figures. The web frontend's cost estimate only applies to rounds from before 2026-12-02.
 - **Structured critique** — Round 2 prompts force each LLM to identify the single strongest and weakest claim in each opponent's anonymized answer, plus state position update + updated confidence — not vague agreement/disagreement.
 - **Structured synthesis** — The chairman is prompted for a 5-section structured output: (1) what the council agrees on, (2) where the council clashes, (3) weakly evidenced claims, (4) recommendation OR explicit non-convergence flag, (5) confidence. The chairman is explicitly permitted to flag non-resolution over producing a forced verdict.
 
 ## Models
 
-> ⚠️ **Not actively maintained.** The model IDs below were refreshed in the code on 2026-10-08 (commit 42a2ca0, "Council models to current generation"), then 465b8ab (Claude Fable 5.1) and 49ae996 (Gemini 4 Argon, 2026-10-30); the rest of the project is still not actively maintained. These commits were pushed to origin/master (the public GitHub repo) 2026-10-30; Casey kept it 2026-11-06; deployed runtime models unverified (Railway and Trigger.dev deploy on push to master, but nobody has checked the live deploy). `src/lib/llm-client.ts` is the source of truth for model IDs; if reviving, check the provider docs linked below.
+`src/lib/llm-client.ts` is the source of truth.
 
-| Member | Model ID (in the code, `src/lib/llm-client.ts`) | Notes |
-|---|---|---|
-| Gemini | `gemini-4-argon` | Google AI SDK. Google Search grounding. |
-| Claude | `claude-fable-5-2` | Anthropic SDK. Web search server tool (`web_search_20260209`), `max_tokens` 16000. |
-| Grok | `grok-4.7` | xAI API via `openai` SDK (`baseURL: "https://api.x.ai/v1"`). Responses API web search. |
-| GPT | `gpt-6-astra` | OpenAI SDK. Responses API web search. |
+| Member | Model | Runs through | Plan |
+|---|---|---|---|
+| Gemini | `gemini-4-neon-high` | Antigravity CLI (`agy`) | Google AI Ultra |
+| Claude | `claude-fable-5-2` | Claude Code CLI (`claude -p`) | Claude Max |
+| Grok | `grok-4.7` | Grok Build CLI (`grok`) | SuperGrok |
+| GPT | `gpt-6-astra` | Codex CLI (`codex exec`) | ChatGPT Pro |
 
-All models have real-time web search enabled. Grok and GPT both use the `openai` npm package — xAI's API is OpenAI-compatible.
+All four search the web. Gemini moved from Argon to Neon on 2026-12-02 because Argon is not offered on the Antigravity plan.
 
-**If a model stops working:** Check [Google AI Studio](https://aistudio.google.com), [Anthropic docs](https://docs.anthropic.com), [xAI docs](https://docs.x.ai), or [OpenAI docs](https://platform.openai.com/docs) for current model IDs.
+**If a member stops working:** read `sudo journalctl -u aicouncil` on Forge. The usual causes are an expired sign-in, a plan limit, or a model id the CLI no longer lists (`grok models`, `agy models`, Codex's model list).
 
 ## Cost
 
-- Per-model rates are not recorded here: the models changed 2026-10-08, so the old per-token rates and the ~$0.10-0.30 per-debate figure no longer apply. Check each provider's pricing page for current rates.
-- Token usage tracked per round in `council_rounds.input_tokens` / `output_tokens`. Cost estimated client-side in the web frontend.
+- No per-token billing: debates draw on the four subscriptions. Each debate uses part of each plan's 5-hour and weekly limits.
+- Not yet confirmed on the provider consoles that no metered charge lands (TECHNICAL-GUIDE → Billing).
 
 ## Conventions
 
 - Never add `Co-Authored-By` lines to git commits
-- Check before running commands that consume paid API credits
+- A debate spends subscription allowance and posts to Discord; it is not a free smoke test
 - Prefer editing existing files over creating new ones
 - Always run `npm run build` to verify TypeScript compiles
 - Technical docs are a blocking dependency — after every bug fix, config change, or gotcha, update `TECHNICAL-GUIDE.md` BEFORE moving to the next code task
 - Keep USER-GUIDE.md current when user-facing behavior changes
-- All LLM API keys go in Trigger.dev dashboard env vars, not in Railway or `.env`
-- `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` must be set in both `.env` (local/Railway) and Trigger.dev dashboard
+- No model API keys anywhere in this project; members run on subscription CLI sign-ins
+- Never run a member CLI without its isolation flags (a bare `codex exec` loads the user's connectors; a bare `grok -p` has a shell)
 
 ## Triggering Debates
 
@@ -355,7 +321,7 @@ There are 3 ways to start a debate:
 | Method | How |
 |---|---|
 | **Claude Code (any project)** | `/council <question>` — global slash command at `~/.claude/commands/council.md` |
-| **Web UI** | Visit `https://aicouncil-production-2677.up.railway.app` and use the form |
+| **Web UI** | Visit `https://forge.tail3b3988.ts.net:8449` (tailnet only) and use the form |
 | **curl / API** | `curl -X POST .../council -d '{"question":"..."}'` |
 
 All methods hit the same `POST /council` REST endpoint. Results post to `#ai-council` on Discord and are viewable on the web frontend.
@@ -373,11 +339,12 @@ By default all 4 members run. To select specific members:
 - 4 LLMs: Gemini, Claude, Grok, GPT
 - 4 rounds: premortem → independent → anonymized critique → chairman synthesis
 - 4 Discord bot accounts in `#ai-council`
-- REST API on Railway
+- One service on Forge (`aicouncil.service`), tailnet only; no Railway, no Trigger.dev
+- Members on subscription CLIs, no metered API keys
 - Supabase (Postgres) for session history
 - Static web app (start debate + browse history)
 - All models have web search enabled
-- Token/cost tracking per round (displayed on web frontend)
+- Token tracking per round (displayed on web frontend)
 - Structured critique prompt (strongest/weakest claim format)
 - Default `POST /council` uses all 4 members; `members` array can override
 - Member selection: `@member` syntax in slash command, checkboxes in web UI
@@ -385,7 +352,7 @@ By default all 4 members run. To select specific members:
 
 ## Future Ideas
 
-- Cost controls — per-session and daily budget limits
+- Usage controls — a cap on debates per day, since each one draws on plan limits
 - Richer web app — side-by-side comparison, round navigation, cost dashboard
 - Streaming for web app (not Discord)
 
@@ -395,4 +362,4 @@ By default all 4 members run. To select specific members:
 |---|---|
 | #ai-council Channel | `1477745064745762928` |
 | Owner (Casey) User ID | `330051108083073026` |
-| Trigger.dev Project | `proj_apzdtbbbzumcfgyqcztp` |
+| Trigger.dev Project (retired, pending deletion) | `proj_apzdtbbbzumcfgyqcztp` |

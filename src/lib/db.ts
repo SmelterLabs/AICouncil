@@ -68,6 +68,20 @@ export async function updateSession(
   if (error) throw new Error(`Failed to update session: ${error.message}`);
 }
 
+export async function failInterruptedSessions(): Promise<number> {
+  const { data, error } = await supabase
+    .from("council_sessions")
+    .update({
+      status: "failed",
+      error: "The service restarted while this debate was running.",
+    })
+    .in("status", ["pending", "in_progress"])
+    .select("id");
+  if (error)
+    throw new Error(`Failed to mark interrupted sessions: ${error.message}`);
+  return data.length;
+}
+
 export async function getSession(
   id: string
 ): Promise<SessionWithRounds | null> {

@@ -1,15 +1,19 @@
 import express from "express";
 import { join } from "path";
-import { tasks } from "@trigger.dev/sdk/v3";
 import {
   createSession,
+  failInterruptedSessions,
   getSession,
   listSessions,
 } from "./lib/db";
+import { runDebate } from "./lib/debate";
 import { CouncilMember, SessionStatus } from "./lib/types";
 
 const app = express();
-const PORT = process.env.PORT || 3001;
+const PORT = Number(process.env.PORT) || 3001;
+// No sign-in on this API and every debate spends subscription allowance, so it
+// listens on loopback only; Tailscale Serve is the one way in from other machines.
+const HOST = "127.0.0.1";
 
 // Middleware
 app.use(express.json());
@@ -40,17 +44,25 @@ app.post("/council", async (req, res) => {
       return;
     }
 
-    const councilMembers: CouncilMember[] = members || ["gemini", "claude", "grok", "gpt"];
+    const allMembers: CouncilMember[] = ["gemini", "claude", "grok", "gpt"];
+    const councilMembers: CouncilMember[] = members || allMembers;
+    if (
+      !Array.isArray(councilMembers) ||
+      councilMembers.length === 0 ||
+      councilMembers.some((m) => !allMembers.includes(m))
+    ) {
+      res.status(400).json({ error: `members must be drawn from ${allMembers.join(", ")}` });
+      return;
+    }
     const source = triggeredBy || "api";
 
     const sessionId = await createSession(question.trim(), councilMembers, source);
 
-    // Fire and forget — trigger the orchestrator
-    await tasks.trigger("council-orchestrate", {
-      sessionId,
-      question: question.trim(),
-      members: councilMembers,
-    });
+    // Fire and forget — the debate runs in this process and records its own
+    // failure on the session; this catch only keeps a rejection from going unhandled.
+    runDebate(sessionId, question.trim(), councilMembers).catch((error) =>
+      console.error(`Debate ${sessionId} failed:`, error)
+    );
 
     res.status(201).json({ sessionId, status: "pending" });
   } catch (error) {
@@ -80,7 +92,11 @@ app.get("/council", async (req, res) => {
   res.json(result);
 });
 
-// Start server
-app.listen(PORT, () => {
-  console.log(`AI Council API running on port ${PORT}`);
+// Debates live in this process, so one that was running when the service
+// stopped can never finish. Mark those failed before taking new requests.
+failInterruptedSessions().then((count) => {
+  if (count) console.log(`Marked ${count} interrupted debate(s) as failed`);
+  app.listen(PORT, HOST, () => {
+    console.log(`AI Council API running on ${HOST}:${PORT}`);
+  });
 });

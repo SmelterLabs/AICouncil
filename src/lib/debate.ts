@@ -1,18 +1,13 @@
-import { batch, task, tasks } from "@trigger.dev/sdk/v3";
-import { getChairmanCounts, insertRound, updateSession } from "../../lib/db";
-import { CouncilMember } from "../../lib/types";
-import { callGemini } from "./call-gemini";
-import { callClaude } from "./call-claude";
-import { callGrok } from "./call-grok";
-import { callGpt } from "./call-gpt";
-import { postDiscord } from "./post-discord";
-import { synthesize } from "./synthesize";
-
-interface OrchestratePayload {
-  sessionId: string;
-  question: string;
-  members: CouncilMember[];
-}
+import { getChairmanCounts, insertRound, updateSession } from "./db";
+import {
+  createThread,
+  getBotToken,
+  postToChannel,
+  postToThread,
+} from "./discord";
+import { traceLLM } from "./langfuse";
+import { generate } from "./llm-client";
+import { CouncilMember } from "./types";
 
 const DEBATE_SYSTEM = `You are participating in a multi-model debate. Several AI models with different training will independently answer this question, then critique each other's answers, then a chairman (a different model that did not participate in the debate) will synthesize.
 
@@ -24,12 +19,58 @@ When you make a factual claim, cite a source if you can. When you reason from yo
 
 Be concise. Use plain language.`;
 
-const TASK_MAP = {
-  gemini: callGemini,
-  claude: callClaude,
-  grok: callGrok,
-  gpt: callGpt,
-} as const;
+const SYNTHESIS_SYSTEM = `You are the chairman of a debate between several AI models. You did not participate in the debate. Your job is to produce a structured synthesis — a map of what the council established, what it failed to establish, and what should be trusted from the debate.
+
+Treat each member's claims with skepticism. A confidently-asserted claim is not evidence — citation, reasoning, and concession patterns are evidence. If a claim was asserted without grounding and never challenged by peers, mark it as weakly supported.
+
+If the debate did not actually resolve the question — for example because every member relied on assertion rather than verifiable evidence, or because key facts are user-specific and were not accessible to the council — say so explicitly rather than producing a forced answer. A flagged non-resolution is more useful than a confident wrong verdict.
+
+Bring your own perspective through the synthesis structure, not by inserting an additional debate position.`;
+
+function ask(member: CouncilMember, prompt: string, system: string) {
+  return traceLLM(
+    `council-${member}`,
+    () => generate(member, prompt, system),
+    prompt
+  );
+}
+
+// Post one round result to #ai-council as that member's bot. The first post of
+// a debate opens the thread. Discord is a mirror, not the record: a failed post
+// is logged and the debate carries on.
+async function postDiscord(
+  channelId: string,
+  threadId: string | undefined,
+  member: CouncilMember,
+  heading: string,
+  content: string,
+  question: string
+): Promise<string | undefined> {
+  try {
+    const token = getBotToken(member);
+    if (!threadId) {
+      const messageId = await postToChannel(
+        channelId,
+        `**Council Debate**\n> ${question}`,
+        token
+      );
+      threadId = await createThread(
+        channelId,
+        messageId,
+        `Council: ${question}`,
+        token
+      );
+    }
+    await postToThread(threadId, `**${heading}**\n\n${content}`, token);
+  } catch (error) {
+    console.error(`Discord post failed (${member}, ${heading}):`, error);
+  }
+  return threadId;
+}
+
+function label(member: string): string {
+  return member.charAt(0).toUpperCase() + member.slice(1);
+}
 
 // Shuffle array (Fisher-Yates). Used to randomize per-reviewer presentation order
 // in Round 2 — addresses LLM-as-judge position bias (60-75% magnitude across the literature).
@@ -186,10 +227,12 @@ async function pickChairman(
   return candidates[Math.floor(Math.random() * candidates.length)];
 }
 
-export const orchestrate = task({
-  id: "council-orchestrate",
-  run: async (payload: OrchestratePayload) => {
-    const { sessionId, question, members } = payload;
+export async function runDebate(
+  sessionId: string,
+  question: string,
+  members: CouncilMember[]
+): Promise<void> {
+  {
     const startTime = Date.now();
     const channelId = process.env.COUNCIL_CHANNEL_ID;
 
@@ -223,25 +266,21 @@ export const orchestrate = task({
 
 Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT write any content beyond the three PREMORTEM lines. You will produce your actual answer in a separate call after this one. Over-producing here breaks the protocol — the premortem must precede position-taking, not co-occur with it.`;
 
-      const premortemBatch = await batch.triggerByTaskAndWait(
-        debaters.map((member) => ({
-          task: TASK_MAP[member],
-          payload: {
-            prompt: premortemPrompt,
-            systemInstruction: premortemSystem,
-          },
-        }))
+      const premortemBatch = await Promise.allSettled(
+        debaters.map((member) => ask(member, premortemPrompt, premortemSystem))
       );
 
       const premortemResponses: Record<string, string> = {};
       for (let i = 0; i < debaters.length; i++) {
         const member = debaters[i];
-        const result = premortemBatch.runs[i];
-        if (!result.ok) {
+        const settled = premortemBatch[i];
+        if (settled.status === "rejected") {
+          console.error(`Premortem failed for ${member}:`, settled.reason);
           // Premortem failure is non-fatal — proceed without it for that member.
           premortemResponses[member] = "";
           continue;
         }
+        const result = { output: settled.value };
         // Store sanitized version (PREMORTEM lines only) for Round 1 prompt,
         // but persist the full raw response in the DB for inspection. Some
         // models over-complete the premortem call by drafting a full answer;
@@ -272,17 +311,11 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
       };
 
       const round1Prompts: Record<string, string> = {};
-      const round1Batch = await batch.triggerByTaskAndWait(
+      const round1Batch = await Promise.all(
         debaters.map((member) => {
           const prompt = buildRound1Prompt(member);
           round1Prompts[member] = prompt;
-          return {
-            task: TASK_MAP[member],
-            payload: {
-              prompt,
-              systemInstruction: DEBATE_SYSTEM,
-            },
-          };
+          return ask(member, prompt, DEBATE_SYSTEM);
         })
       );
 
@@ -292,13 +325,7 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
 
       for (let i = 0; i < debaters.length; i++) {
         const member = debaters[i];
-        const result = round1Batch.runs[i];
-
-        if (!result.ok) {
-          throw new Error(
-            `Round 1 failed for ${member}: ${JSON.stringify(result.error)}`
-          );
-        }
+        const result = { output: round1Batch[i] };
 
         round1Responses[member] = result.output.response;
         const round1Confidence = parseConfidence(result.output.response);
@@ -319,24 +346,14 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
 
         // Post to Discord (sequential — first creates thread, rest post to it)
         if (channelId) {
-          const discordResult = await tasks.triggerAndWait(
-            "council-post-discord",
-            {
-              round: 1,
-              member,
-              content: result.output.response,
-              sessionQuestion: question,
-              channelId,
-              threadId,
-            }
+          threadId = await postDiscord(
+            channelId,
+            threadId,
+            member,
+            `Round 1 — ${label(member)}`,
+            result.output.response,
+            question
           );
-
-          if (discordResult.ok) {
-            const discordOutput = discordResult.output as {
-              threadId: string;
-            };
-            threadId = discordOutput.threadId;
-          }
         }
       }
 
@@ -355,7 +372,7 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
       const round2Mappings: Record<string, Record<string, string>> = {}; // reviewer -> { A: peerName, B: peerName, ... }
 
       if (debaters.length >= 2) {
-        const round2Batch = await batch.triggerByTaskAndWait(
+        const round2Batch = await Promise.all(
           debaters.map((member) => {
             const peers = debaters.filter((m) => m !== member);
             const shuffledPeers = shuffleArray(peers);
@@ -377,25 +394,13 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
             const critiquePrompt = `Original question: ${question}\n\nYour Round 1 answer:\n${round1Responses[member]}\n\nOther participants' answers (anonymized — model identities are hidden to reduce identity bias):\n${otherResponses}\n\nFor each other participant's answer:\n1. Identify their single strongest claim and briefly say why it's strong.\n2. Identify their single weakest claim and explain why it's wrong or unsupported.\n3. If their answer changes your position on anything, state what you'd revise and why.\n\nReference responses by their letter (e.g., "Response A's strongest claim is..."). Be concise. No preamble.\n\nAfter your critique, state your updated confidence in your Round 1 answer:\n\nUPDATED CONFIDENCE: <integer 0-10, your confidence in your Round 1 answer after seeing the others>`;
             round2Prompts[member] = critiquePrompt;
 
-            return {
-              task: TASK_MAP[member],
-              payload: {
-                prompt: critiquePrompt,
-                systemInstruction: DEBATE_SYSTEM,
-              },
-            };
+            return ask(member, critiquePrompt, DEBATE_SYSTEM);
           })
         );
 
         for (let i = 0; i < debaters.length; i++) {
           const member = debaters[i];
-          const result = round2Batch.runs[i];
-
-          if (!result.ok) {
-            throw new Error(
-              `Round 2 failed for ${member}: ${JSON.stringify(result.error)}`
-            );
-          }
+          const result = { output: round2Batch[i] };
 
           round2Responses[member] = result.output.response;
           const round2Confidence = parseConfidence(result.output.response);
@@ -416,14 +421,14 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
 
           // Post to Discord
           if (channelId && threadId) {
-            await tasks.triggerAndWait("council-post-discord", {
-              round: 2,
-              member,
-              content: result.output.response,
-              sessionQuestion: question,
+            await postDiscord(
               channelId,
               threadId,
-            });
+              member,
+              `Round 2 — ${label(member)} (Critique)`,
+              result.output.response,
+              question
+            );
           }
         }
       }
@@ -469,39 +474,34 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
         }
       }
 
-      const synthesisResult = await tasks.triggerAndWait(
-        "council-synthesize",
-        {
-          question,
-          allRounds: allRoundsData,
-          synthesizer: chairman,
-        }
+      let synthesisPrompt = `Original question: ${question}\n\n`;
+      synthesisPrompt += `Below is the full debate transcript:\n\n`;
+      for (const round of allRoundsData) {
+        synthesisPrompt += `--- Round ${round.round} — ${label(round.member)} (${round.role}) ---\n`;
+        synthesisPrompt += `${round.response}\n\n`;
+      }
+      synthesisPrompt += `Produce the synthesis in this structure:\n\n`;
+      synthesisPrompt += `1. **What the council agrees on** — points multiple members converged on independently in Round 1, before peer review. These are high-confidence signals.\n`;
+      synthesisPrompt += `2. **Where the council clashes** — genuine disagreements that survived Round 2. Present both sides with their reasoning. Do not pick a winner here.\n`;
+      synthesisPrompt += `3. **Weakly evidenced claims** — assertions any member made that were not grounded (no citation, no reasoning, no verification mechanism). Flag confident hallucinations.\n`;
+      synthesisPrompt += `4. **Recommendation** — your best read of the answer, OR a flag that the debate did not resolve. If the latter, explain why and what would be needed to resolve.\n`;
+      synthesisPrompt += `5. **Confidence** — your stated confidence in the recommendation, on a 0-10 scale.\n`;
+
+      const synthesisOutput = await ask(
+        chairman,
+        synthesisPrompt,
+        SYNTHESIS_SYSTEM
       );
 
-      if (!synthesisResult.ok) {
-        throw new Error(
-          `Synthesis failed: ${JSON.stringify(synthesisResult.error)}`
-        );
-      }
-
-      const synthesisOutput = synthesisResult.output as {
-        synthesis: string;
-        modelId: string;
-        durationMs: number;
-        prompt: string;
-        inputTokens?: number;
-        outputTokens?: number;
-      };
-
-      const synthesisConfidence = parseConfidence(synthesisOutput.synthesis);
+      const synthesisConfidence = parseConfidence(synthesisOutput.response);
 
       await insertRound(
         sessionId,
         3,
         chairman,
         "synthesize",
-        synthesisOutput.prompt,
-        synthesisOutput.synthesis,
+        synthesisPrompt,
+        synthesisOutput.response,
         synthesisOutput.modelId,
         synthesisOutput.durationMs,
         synthesisOutput.inputTokens,
@@ -511,14 +511,14 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
 
       // Post synthesis to Discord
       if (channelId && threadId) {
-        await tasks.triggerAndWait("council-post-discord", {
-          round: 3,
-          member: chairman,
-          content: synthesisOutput.synthesis,
-          sessionQuestion: question,
+        await postDiscord(
           channelId,
           threadId,
-        });
+          chairman,
+          `Round 3 — ${label(chairman)} (Synthesis)`,
+          synthesisOutput.response,
+          question
+        );
       }
 
       // ── Compute and post confidence dispersion diagnostic ──
@@ -541,14 +541,14 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
       const diagnosticText = formatDiagnosticForDiscord(diagnostic);
 
       if (channelId && threadId) {
-        await tasks.triggerAndWait("council-post-discord", {
-          round: 3,
-          member: chairman,
-          content: diagnosticText,
-          sessionQuestion: question,
+        await postDiscord(
           channelId,
           threadId,
-        });
+          chairman,
+          `Round 3 — ${label(chairman)} (Synthesis)`,
+          diagnosticText,
+          question
+        );
       }
 
       // ── Complete ──
@@ -556,11 +556,10 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
       await updateSession(sessionId, {
         status: "completed",
         synthesizer: chairman,
-        synthesis: synthesisOutput.synthesis,
+        synthesis: synthesisOutput.response,
         totalDurationMs,
       });
 
-      return { sessionId, status: "completed", totalDurationMs };
     } catch (error) {
       const errorMessage =
         error instanceof Error ? error.message : String(error);
@@ -570,5 +569,5 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
       });
       throw error;
     }
-  },
-});
+  }
+}
