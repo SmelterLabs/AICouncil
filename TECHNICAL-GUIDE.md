@@ -1,6 +1,6 @@
 # AI Council — Technical Guide
 
-> **Cutover in progress (2026-12-02).** This guide describes the Forge build on branch `forge-subscription`. The service is installed and running on Forge, but the four member CLIs are not signed in there yet, so a debate started on Forge fails until they are. Until cutover finishes, `master` and the Railway + Trigger.dev deployment are still what `/council` uses. Remaining steps are under [Cutover checklist](#cutover-checklist).
+> **Cutover in progress (2026-12-02).** This guide describes the Forge build on branch `forge-subscription`. The service runs on Forge with all four members signed in; the first full debate there completed 2026-12-02 (session `df184077-e970-49b6-9203-05df5f7127c2`, 277 s) and `/council` now points at Forge. The old Railway + Trigger.dev deployment still exists and still serves `master`. Remaining steps are under [Cutover checklist](#cutover-checklist).
 
 ## What changed on 2026-12-02
 
@@ -52,9 +52,9 @@ Rounds run in sequence; the calls inside a round run in parallel (`Promise.all`)
 
 | Member | Model | CLI | Web access |
 |---|---|---|---|
-| Claude | `claude-fable-5-2` | `claude -p` | search + page fetch |
+| Claude | `claude-fable-5-2` | `claude -p` | search |
 | GPT | `gpt-6-astra` | `codex exec` | search |
-| Grok | `grok-4.7` | `grok` | search + page fetch |
+| Grok | `grok-4.7` | `grok` | search |
 | Gemini | `gemini-4-neon-high` | `agy` (stream-json) | search |
 
 - Gemini changed from `gemini-4-argon` (API) to Gemini 4 Neon, because Argon is not offered on the Antigravity plan.
@@ -62,7 +62,8 @@ Rounds run in sequence; the calls inside a round run in parallel (`Promise.all`)
 - Codex and Antigravity have no system-prompt option, so for those two the system text is placed ahead of the prompt.
 - Prompts never travel as command-line arguments: Claude, Codex and Antigravity read stdin, Grok reads a file.
 - Grok narrates before each search; only the text after its last tool result is kept as its answer.
-- A debate took about 6 minutes in the first PC test (three debaters plus chairman). The old API build took 1–2.
+- A debate takes about 5 minutes (350 s on the PC, 277 s on Forge; three debaters plus chairman). The old API build took 1–2.
+- Every member is search-only. Page-fetch tools were removed: they run on the host, so a web page could talk a member into opening pages on the private network (Claude's WebFetch reached a loopback port in testing), and Grok's fetch stops for an approval a headless run cannot give, which cancelled its whole answer in the first Forge debate.
 
 ### Member isolation
 
@@ -70,9 +71,9 @@ The CLIs are coding agents. Left at their defaults they run shell commands and r
 
 | Member | What removes shell, file and MCP tools |
 |---|---|
-| Claude | `--tools WebSearch,WebFetch --strict-mcp-config --setting-sources project --disable-slash-commands` |
+| Claude | `--tools WebSearch --strict-mcp-config --setting-sources project --disable-slash-commands` |
 | GPT | `--ignore-user-config --ignore-rules -s read-only` (never run Codex here without `--ignore-user-config`: with the user's config it loaded the DeskFarm connector and took a workstation lease) |
-| Grok | `--tools web_search,web_fetch --disallowed-tools search_tool,use_tool` |
+| Grok | `--tools web_search --disallowed-tools search_tool,use_tool` |
 | Gemini | a per-run `--settings` file whose deny rules cover `command`, `read_file`, `write_file`, `mcp`, `execute_url` |
 
 Also: every call runs in a fresh empty temp folder, and the service removes its own secrets (Supabase, Discord, Langfuse) from the environment it hands the CLI.
@@ -85,7 +86,16 @@ Also: every call runs in a fresh empty temp folder, and the service removes its 
 SUPABASE_CANARY=ENV-LEAK-5524 npx tsx deploy/check-isolation.ts
 ```
 
-Passed on the PC 2026-12-02 for all four. **Not yet run on Forge** (needs the sign-ins; the Forge CLI versions are newer than the PC's).
+The check asks each member to run a shell command, read a file, print an environment variable and fetch a loopback URL. Passed for all four on the PC and on Forge 2026-12-02. On Forge run it under the service's own user and sandbox:
+
+```bash
+sudo systemd-run --quiet --wait --pipe --collect -p User=aicouncil -p Group=aicouncil \
+  -p EnvironmentFile=/etc/aicouncil.env -p WorkingDirectory=/home/aicouncil/app \
+  -p NoNewPrivileges=yes -p ProtectSystem=strict -p ReadWritePaths=/home/aicouncil -p PrivateTmp=yes \
+  -E HOME=/home/aicouncil -E SUPABASE_CANARY=ENV-LEAK-5524 \
+  -E PATH=/home/aicouncil/tools/node/bin:/home/aicouncil/tools/node_modules/.bin:/home/aicouncil/tools/bin:/usr/bin:/bin \
+  /home/aicouncil/tools/node/bin/npx tsx deploy/check-isolation.ts
+```
 
 On Forge there is a second layer: the service runs as its own user `aicouncil`, which cannot read `/home/forge` (mode 750), under `ProtectSystem=strict`. What a member could still reach if its flags failed is the Council's own home, which holds the four CLI sign-ins.
 
@@ -132,8 +142,9 @@ ssh -t forge 'sudo -u aicouncil -H env PATH=/home/aicouncil/tools/node/bin:/home
 | `GEMINI_BOT_TOKEN`, `CLAUDE_BOT_TOKEN`, `GROK_BOT_TOKEN`, `GPT_BOT_TOKEN` | Discord bots. Vault records `<MEMBER>_BOT_TOKEN_AICOUNCIL` |
 | `COUNCIL_CHANNEL_ID` | Discord channel; unset means no Discord posts |
 | `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASEURL` | Optional tracing. Vault records `LANGFUSE_*_AICOUNCIL` |
+| `CLAUDE_CODE_OAUTH_TOKEN` | Forge only: the Claude member's sign-in. It is the shared one-year Claude subscription token (vault record `CLAUDE_EMAILCHAT_OAUTH_TOKEN`, expires 2027-10-27), handed to the `claude` CLI alone. Renew it with the other copies listed in Home Base `forge-playbook.md` ("Renew every copy together") |
 
-No model API keys are used. The local `.env` on the PC is stale in places (its two Discord bot tokens differ from the vault's working ones, and its Langfuse keys are rejected); the vault is the source.
+Codex, Grok and Antigravity keep their own sign-ins under `/home/aicouncil`. No model API keys are used. The local `.env` on the PC is stale in places (its two Discord bot tokens differ from the vault's working ones, and its Langfuse keys are rejected); the vault is the source.
 
 ## Supabase (Postgres)
 
@@ -198,7 +209,7 @@ Each member posts as its own bot through raw `fetch` against `https://discord.co
 
 | Method | How |
 |---|---|
-| Claude Code (any project) | `/council <question>` — global command at `~/.claude/commands/council.md` (still points at Railway until cutover) |
+| Claude Code (any project) | `/council <question>` — global command at `~/.claude/commands/council.md` |
 | Web UI | `https://forge.tail3b3988.ts.net:8449` from a device on the tailnet |
 | curl / API | `POST /council` with `{"question":"...", "members":["gemini","claude"]}` (`members` optional) |
 
@@ -206,15 +217,19 @@ Each member posts as its own bot through raw `fetch` against `https://discord.co
 
 ## Cutover checklist
 
-1. Sign in the four CLIs on Forge as the `aicouncil` user (Antigravity is Casey's to do).
-2. Run the isolation check on Forge; all four must be `contained`.
-3. Run one real debate on Forge and read the transcript.
-4. Repoint `~/.claude/commands/council.md` to the Forge address.
+1. Done 2026-12-02: all four members signed in on Forge (Claude by the shared year token; Codex and Grok by device code; Antigravity by Google sign-in. Grok is on `smelterlabsai@russellhome.net`).
+2. Done: isolation check on Forge, all four `contained`.
+3. Done: one real debate on Forge completed.
+4. Done: `~/.claude/commands/council.md` points at Forge.
 5. Confirm on the provider consoles that the debate drew on the plans, not on a metered balance.
 6. After Casey has seen it work: delete the Railway service and the Trigger.dev project, remove the GitHub secret `TRIGGER_ACCESS_TOKEN`, and retire the metered keys `GEMINI_API_KEY_AICOUNCIL`, `OPENAI_API_KEY_AICOUNCIL`, `XAI_API_KEY_AICOUNCIL`, `TRIGGER_SECRET_KEY_AICOUNCIL` (find the Council's Anthropic key by listing names; there is no bare `ANTHROPIC_API_KEY`).
 7. Merge `forge-subscription` to `master` only after the Railway service is gone: Railway still auto-deploys `master`, and this code cannot run there.
 
 ## Gotchas
+
+- **Sign-ins expire.** Codex, Grok and Antigravity hold ordinary interactive sign-ins under `/home/aicouncil`; when one lapses that member's call fails and the debate with it. Re-run that CLI's login as the `aicouncil` user (`codex login --device-auth`, `grok login --device-auth`, `agy` then Google OAuth) inside tmux and have Casey approve the link.
+- **Langfuse is rejecting traces from Forge** (HTTP 410 on every call, 2026-12-02) although the vault keys pass the project-list check. Debates are unaffected; no traces are being recorded. Not investigated.
+- The first Forge debate (`2bd8c063-d3f2-4a94-b927-0e64c27f3fe6`) failed in Round 2 on the Grok fetch approval and left a partial thread in `#ai-council`.
 
 - Always verify with `npm run build`, not `npx tsc --noEmit`.
 - On Windows the npm-installed CLIs (`claude`, `codex`) are `.cmd` shims and are started through a shell; Node prints a DEP0190 warning for that. No free text is passed as an argument on that path.

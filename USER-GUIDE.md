@@ -2,7 +2,7 @@
 
 > ⚠️ **Partially stale — this project is not actively maintained.** The debate-flow description below predates the 2026-05-26 redesign (which added a private premortem round, anonymized critiques, chairman recusal from the debate, and a confidence-dispersion diagnostic posted to Discord), and the member/model/pricing details are unmaintained. **CLAUDE.md is the current reference** for how debates actually run. **Also stale: the "From Discord" `!council` method below is retired — the ChemAI bot was deleted 2026-08-22.**
 
-> **Cutover in progress (2026-12-02).** This file describes the Forge build on branch `forge-subscription`: one service on Forge, members on subscription CLIs. Until the four CLIs are signed in on Forge and `/council` is repointed, the live `/council` still uses the old Railway + Trigger.dev deployment from `master`. Remaining steps: TECHNICAL-GUIDE → Cutover checklist.
+> **Cutover in progress (2026-12-02).** This file describes the Forge build on branch `forge-subscription`: one service on Forge, members on subscription CLIs. Since 2026-12-02 `/council` points at Forge. The old Railway + Trigger.dev deployment still exists and still serves `master` until it is deleted. Remaining steps: TECHNICAL-GUIDE → Cutover checklist.
 
 AI Council is a structured debate engine. Ask a question, and 4 AI models (Gemini, Claude, Grok, GPT) independently answer it, critique each other's positions, and produce a synthesized final answer.
 
@@ -74,7 +74,7 @@ Each debate has 3 rounds:
 
 3. **Round 3 — Synthesis**: One AI (rotated each debate) reads everything from Rounds 1 and 2, then writes a final synthesis covering points of agreement, disagreement, and a combined answer.
 
-A full debate takes several minutes (about 6 in the first test on the subscription CLIs; the old API build took 1-2).
+A full debate takes about 5 minutes on the subscription CLIs (the old API build took 1-2).
 
 ## Viewing Results
 

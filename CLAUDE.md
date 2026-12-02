@@ -2,7 +2,7 @@
 
 ## What This Is
 
-> **Cutover in progress (2026-12-02).** This file describes the Forge build on branch `forge-subscription`: one service on Forge, members on subscription CLIs. Until the four CLIs are signed in on Forge and `/council` is repointed, the live `/council` still uses the old Railway + Trigger.dev deployment from `master`. Remaining steps: TECHNICAL-GUIDE → Cutover checklist.
+> **Cutover in progress (2026-12-02).** This file describes the Forge build on branch `forge-subscription`: one service on Forge, members on subscription CLIs. Since 2026-12-02 `/council` points at Forge. The old Railway + Trigger.dev deployment still exists and still serves `master` until it is deleted. Remaining steps: TECHNICAL-GUIDE → Cutover checklist.
 
 A structured debate engine where multiple LLMs independently answer a question, critique each other's positions across multiple rounds, and produce a synthesized final answer highlighting agreement and dissent. Built with TypeScript, Express and Supabase (Postgres); each member is called through its vendor's subscription command-line agent, not a metered API.
 

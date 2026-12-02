@@ -50,7 +50,9 @@ const AGY_SETTINGS = JSON.stringify({
 });
 
 // The service's own credentials, which no member needs.
-const OWN_SECRET = /^(SUPABASE_|LANGFUSE_|COUNCIL_|CLICKUP_|TRIGGER_)|_BOT_TOKEN$/;
+// The Claude sign-in token is held back too and handed to the claude CLI alone.
+const OWN_SECRET =
+  /^(SUPABASE_|LANGFUSE_|COUNCIL_|CLICKUP_|TRIGGER_|CLAUDE_CODE_OAUTH_TOKEN$)|_BOT_TOKEN$/;
 const MEMBER_ENV = Object.fromEntries(
   Object.entries(process.env).filter(([name]) => !OWN_SECRET.test(name))
 );
@@ -66,12 +68,13 @@ function run(
   cmd: string,
   args: string[],
   cwd: string,
-  stdin: string
+  stdin: string,
+  env: NodeJS.ProcessEnv = MEMBER_ENV
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       cwd,
-      env: MEMBER_ENV,
+      env,
       shell: cmd.endsWith(".cmd"),
       timeout: CALL_TIMEOUT_MS,
     });
@@ -117,8 +120,10 @@ export async function generate(
               "-p",
               "--model", CLAUDE_MODEL,
               "--system-prompt-file", "system.txt",
-              "--tools", "WebSearch,WebFetch",
-              "--allowedTools", "WebSearch,WebFetch",
+              // Search only: WebFetch runs on this machine and can open pages
+              // on the private network, which a web page could talk it into.
+              "--tools", "WebSearch",
+              "--allowedTools", "WebSearch",
               "--strict-mcp-config",
               "--setting-sources", "project",
               "--disable-slash-commands",
@@ -126,7 +131,11 @@ export async function generate(
               "--output-format", "json",
             ],
             dir,
-            prompt
+            prompt,
+            {
+              ...MEMBER_ENV,
+              CLAUDE_CODE_OAUTH_TOKEN: process.env.CLAUDE_CODE_OAUTH_TOKEN,
+            }
           )
         );
         if (r.is_error) throw new Error(`claude: ${r.result}`);
@@ -178,7 +187,9 @@ export async function generate(
               "--prompt-file", "prompt.txt",
               "--system-prompt-file", "system.txt",
               "-m", GROK_MODEL,
-              "--tools", "web_search,web_fetch",
+              // Search only: Grok's page fetch runs on this machine and stops
+              // for an approval that a headless run cannot give.
+              "--tools", "web_search",
               "--disallowed-tools", "search_tool,use_tool",
               "--output-format", "streaming-messages-json",
               "--no-memory",
@@ -204,7 +215,9 @@ export async function generate(
           .join("\n\n");
         const result = events.find((e) => e.type === "result");
         if (!result || result.is_error)
-          throw new Error(`grok: ${result?.result ?? "no result event"}`);
+          throw new Error(
+            `grok: ${result ? `${result.subtype} ${result.errors ?? ""}` : "no result event"}`
+          );
         modelId = `${GROK_MODEL}@grok-build`;
         inputTokens = result.usage?.input_tokens;
         outputTokens = result.usage?.output_tokens;
