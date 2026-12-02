@@ -18,7 +18,25 @@ if (!supabaseUrl || !supabaseKey) {
   );
 }
 
-const supabase = createClient(supabaseUrl, supabaseKey);
+const supabase = createClient(supabaseUrl, supabaseKey, {
+  global: {
+    // supabase-js reports a dead host as "TypeError: fetch failed" and drops
+    // the cause. A paused project loses DNS; the cause (ENOTFOUND and the
+    // hostname) is what makes that diagnosable.
+    fetch: async (input, init) => {
+      try {
+        return await fetch(input, init);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const cause =
+          err instanceof Error && err.cause instanceof Error
+            ? err.cause.message
+            : "";
+        throw new Error(cause ? `${message} (${cause})` : message);
+      }
+    },
+  },
+});
 
 export async function createSession(
   question: string,

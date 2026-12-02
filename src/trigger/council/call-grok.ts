@@ -4,12 +4,19 @@ import { traceLLM } from "../lib/langfuse";
 
 export const callGrok = task({
   id: "council-call-grok",
-  run: async (payload: { prompt: string; systemInstruction: string }) => {
+  run: async (payload: {
+    prompt: string;
+    systemInstruction: string;
+    search?: boolean;
+  }) => {
     const start = Date.now();
     const client = createLLMClient("grok");
     const result = await traceLLM(
       "council-grok",
-      () => client.generate(payload.prompt, payload.systemInstruction),
+      () =>
+        client.generate(payload.prompt, payload.systemInstruction, {
+          search: payload.search,
+        }),
       payload.prompt
     );
     const durationMs = Date.now() - start;

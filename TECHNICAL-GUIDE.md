@@ -1,6 +1,6 @@
 # AI Council — Technical Guide
 
-> ⚠️ **Not actively maintained.** The model IDs below were refreshed in the code on 2026-10-08 (commit 42a2ca0, "Council models to current generation"); the current IDs come from the later commits 465b8ab (Claude Fable 5.1) and 49ae996 (Gemini 4 Argon, 2026-10-30); the rest of the project is still not actively maintained. These commits were pushed to origin/master (the public GitHub repo) 2026-10-30; Casey kept it 2026-11-06; deployed runtime models unverified (Railway and Trigger.dev deploy on push to master, but nobody has checked the live deploy). `src/lib/llm-client.ts` is the source of truth for model IDs; apart from the Gemini rates noted under Models, per-model rates are not recorded here.
+Model IDs were re-checked against provider docs on 2026-12-01. `src/lib/llm-client.ts` is the source of truth. Production runs these IDs only after the commit is on `master`; Railway and Trigger.dev both deploy from that branch, and this guide does not claim a live deploy was verified. Short-context rates are in CLAUDE.md → Cost and in `web/session.html`.
 
 ## Quick Start
 
@@ -74,7 +74,7 @@ Uses Supabase free tier as a shared cloud database. Both the Express server (Rai
 
 Production is the personal Russell organization's project `fkaawrrlhxcmzhhvgdmf` (provider display name: UNICOM Target Qualifier), also consumed by the older qualifier app. Do not confuse it with the separate active UTQ project `djbipzfrrgxerpcvwvoz`. The canonical modern service-role key is BWS AI Keys `SUPABASE_SECRET_KEY_AICOUNCIL`, record `06b3be08-bd55-44c2-b4c5-b4f100228101`; inject it as `SUPABASE_SERVICE_ROLE_KEY` in Railway, Trigger prod and local `.env`. Never substitute a JWT-signing rotation for this modern API key.
 
-A paused free project can lose DNS and report an empty key list. With explicit restoration authority, verify ownership/free plan and supported restore versions before the provider's paused-project resume; never recreate/migrate the database as a recovery shortcut. Verify existing sessions via `GET /council?limit=1` and `GET /council/:id`, not the shallow `/health`. New `POST /council` debates incur model usage and Discord posts, so are not a free smoke test. Recovery evidence and exact deployed commit are in `journal/2026-10-27-database-recovery.md`.
+A paused free project goes `INACTIVE` and its hostname (`<ref>.supabase.co`) returns NXDOMAIN. `/health` still returns 200, because it never touches the database. `GET /council` and `POST /council` then fail; before 2026-12-01 an unhandled rejection on the list route could also restart the API process. Restore with the management API `POST /v1/projects/{ref}/restore` (the project stays on the free plan). Do not create a replacement project. Verify with `GET /council?limit=1`, not `/health`. New `POST /council` debates spend model usage and post to Discord, so they are not a free smoke test. The 2026-10-27 recovery is in `journal/2026-10-27-database-recovery.md`. On 2026-12-01 the same project was `INACTIVE` again and was restored the same way.
 
 No initialization step required — the Supabase client connects on first use. All db functions in `src/lib/db.ts` are async.
 
@@ -89,24 +89,33 @@ interface LLMClient {
 }
 ```
 
-Factory function `createLLMClient(member)` returns the appropriate client. Models:
-- Gemini: `gemini-4-argon` (since 2026-10-30) — uses `@google/genai` SDK (v1.x) with Google Search grounding (`googleSearch` tool). Gemini 4 Argon is Google's flagship stable reasoning model (October 2026), matching the flagship tier of the other members. It is paid-tier only (no free tier): $2/$10 per 1M input/output through 2026-11-30, then $4/$20.
-- Claude: `claude-fable-5-2` — `max_tokens` 16000, with web search (`web_search_20260209` server tool)
-- Grok: `grok-4.7` — xAI API via `openai` SDK with `baseURL: "https://api.x.ai/v1"`, Responses API with `web_search` tool
-- GPT: `gpt-6-astra` — OpenAI API via `openai` SDK, Responses API with `web_search_preview` tool
+Factory function `createLLMClient(member)` returns the appropriate client. Models, verified 2026-12-01:
+- Gemini: `gemini-4-neon` — `@google/genai` SDK (v1.x) with Google Search grounding (`googleSearch` tool). Paid tier only, $3/$15 per 1M input/output. Thinking tokens are billed as output; `thoughtsTokenCount` is added to `candidatesTokenCount` before storing `output_tokens`. Replaced `gemini-4-argon`.
+- Claude: `claude-fable-5-2` — still the latest public flagship. `max_tokens` 16000, web search (`web_search_20260209` server tool). `web_search_20260318` exists and adds response-inclusion control this client does not use, so the older tool version stays.
+- Grok: `grok-4.7` — still the latest flagship. xAI API via `openai` SDK with `baseURL: "https://api.x.ai/v1"`, Responses API with `web_search` tool.
+- GPT: `gpt-6.2-astra` — OpenAI Responses API with `web_search` (migrated off `web_search_preview` with the model change). Each call is a single turn, so the system prompt stays in top-level `instructions`, which GPT-6.2 treats as guidance for the current request.
 
-(These are the IDs in the code as of 2026-10-30, commit 49ae996; `src/lib/llm-client.ts` is the source of truth. See the banner at the top for the deployment caveat.)
+Round 1, Round 2, and synthesis attach each provider's web search tool. The premortem call passes `search: false`, because that prompt forbids search and an attached tool was making models search and draft the answer anyway. Grok and GPT both use the `openai` npm package (xAI's API is OpenAI-compatible).
 
-All models have real-time web search always enabled. The models decide when to actually search based on the question — no manual toggling needed. Grok and GPT both use the `openai` npm package (xAI's API is OpenAI-compatible).
+Billing is the provider API account behind each key (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`, `OPENAI_API_KEY`), metered per token. The chat allowances in the Gemini app, claude.ai, ChatGPT, and the shared Grok and Cursor weekly pool are separate products. This server cannot draw from them, and there is no code path that switches a debate onto those pools.
+
+A paid plan can offset the API bill only as a credit claimed onto the same API account that owns the key. Calls stay metered. When the credit is gone, the API uses purchased credit or stops. It does not charge the chat plan. Whether a credit has been claimed is visible only in that provider's billing settings, not in this repo. Checked 2026-12-01:
+
+| Member | Subscription credit that can pay the API key |
+|---|---|
+| GPT | ChatGPT Pro: $100, $200, or $500 a month, matching the tier, after linking the organization that owns `OPENAI_API_KEY`. Plus includes none. Business is $20 or $100 per paid seat, pooled and capped at $500 a workspace. |
+| Claude | Pro includes none. Max is $100 a month, Ultra $200, Team up to $500, after linking the Console organization that owns `ANTHROPIC_API_KEY`. |
+| Gemini | Google AI Pro includes $10 a month of claimable Cloud credit, Ultra $40 or $100, applicable to `GEMINI_API_KEY`. Neon has no free API tier. The Neon allowance inside the Gemini app does not cover this server. |
+| Grok | A paid X plan includes API access. Token charges come from prepaid console credits or a monthly invoice. They are not taken from the Grok and Cursor weekly pool. |
 
 ### Token/Cost Tracking
 
 Each LLM call captures `input_tokens` and `output_tokens` from the SDK response, stored in `council_rounds`. Token extraction per SDK:
-- Gemini: `result.usageMetadata.promptTokenCount` / `candidatesTokenCount`
+- Gemini: `result.usageMetadata.promptTokenCount` / `candidatesTokenCount + thoughtsTokenCount`
 - Claude: `message.usage.input_tokens` / `output_tokens`
 - Grok/GPT: `response.usage.input_tokens` / `output_tokens` (OpenAI Responses API format)
 
-Cost estimation is client-side only (in `web/session.html`), not stored in DB. Apart from the Gemini rates noted under Models above (dated: they step up 2026-12-01), per-model rates are not recorded in this guide; read them from `web/session.html` or the providers' pricing pages.
+Cost estimation is client-side only (in `web/session.html`), not stored in DB. Current short-context rates are also listed in CLAUDE.md → Cost. The page does not add search-tool fees or long-context surcharges. Historical model IDs keep the rates they were entered with; `gemini-4-argon` rows are estimated at the pre-2026-12-01 launch price ($2/$10), not the $4/$20 rate that started that day.
 
 ### Langfuse Observability
 
@@ -295,9 +304,10 @@ The backend already supports the `members` array in `POST /council`. The slash c
 ## Gotchas
 
 - **Gemini SDK**: Uses `@google/genai` (v1.x), NOT the legacy `@google/generative-ai` (v0.x). New SDK API: `ai.models.generateContent({ model, contents, config: { systemInstruction, tools } })`, response text via `result.text` (property, not method). **Important:** The new SDK defaults to 5 retry attempts with exponential backoff on 503s — configure `httpOptions: { timeout, retryOptions: { attempts: 2 } }` to avoid burning through the Trigger.dev maxDuration on transient 503 errors.
-- **Gemini model**: The code uses `gemini-4-argon` (since 2026-10-30, commit 49ae996), a stable paid-tier-only model. History: it was switched from `gemini-3.1-pro-preview` to `gemini-2.5-pro` (GA) because the 3.1 preview had extended 503 outages (24+ hours) in March 2026, went back to the 3.1 preview on 2026-10-08 (42a2ca0), then moved to Gemini 3.8 Flash (465b8ab) and Argon. The retry-limit setting above (`retryOptions: { attempts: 2 }`) still matters; if 503s return, fall back to another GA model.
+- **Gemini model**: The code uses `gemini-4-neon` (since 2026-12-01), a stable paid-tier-only model. History: `gemini-3.1-pro-preview` → `gemini-2.5-pro` after extended 503s in March 2026 → back to the 3.1 preview (42a2ca0, 2026-10-08) → Gemini 3.8 Flash (465b8ab) → Argon (49ae996, 2026-10-30) → Neon. The retry-limit setting above (`retryOptions: { attempts: 2 }`) still matters; if 503s return, fall back to another GA model (`gemini-4-hydrogen` for everyday work, `gemini-4-carbon` if Neon itself is the outage).
 - `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` must be set in BOTH `.env` (Express/Railway) AND Trigger.dev dashboard — both environments need database access
 - Discord threads have a 100-char name limit — `createThread()` truncates automatically
-- The orchestrator writes to Supabase after each round, but if a DB write fails the debate continues — the database is for history, not orchestration state
+- The orchestrator writes to Supabase after each round. A failed write throws. A retried `council-orchestrate` run (3 attempts, `maxDuration` 900s) reuses the chairman and any round rows already stored, and only calls members who do not yet have that round. One member failing Round 1 or Round 2 no longer fails the session when someone else answered; the chairman is told who is missing. The session is marked `failed` only on the last attempt.
+- `GET /council` and `GET /council/:id` catch database errors and return JSON. A dead database does not have to take down the process. The list used to be an unhandled rejection.
 - Synthesizer rotation (pre-2026-05-26): the original implementation used `Date.now() % members.length` — effectively random. Replaced 2026-05-26 by rotation-with-recusal (lowest past synthesizer count wins; chairman recused from debating in ≥3-member councils). See CLAUDE.md → Key Patterns.
 - All db functions are async — always `await` them

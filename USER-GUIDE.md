@@ -1,6 +1,6 @@
 # AI Council — User Guide
 
-> ⚠️ **Partially stale — this project is not actively maintained.** The debate-flow description below predates the 2026-05-26 redesign (which added a private premortem round, anonymized critiques, chairman recusal from the debate, and a confidence-dispersion diagnostic posted to Discord), and the member/model/pricing details are unmaintained. **CLAUDE.md is the current reference** for how debates actually run. **Also stale: the "From Discord" `!council` method below is retired — the ChemAI bot was deleted 2026-08-22.**
+> ⚠️ **Partially stale.** The debate-flow description below predates the 2026-05-26 redesign (private premortem, anonymized critiques, chairman recusal, confidence-dispersion diagnostic posted to Discord). **CLAUDE.md is the current reference** for how debates run and which models they use (refreshed 2026-12-01: Gemini 4 Neon, Claude Fable 5.2, Grok 4.7, GPT-6.2 Astra). **Also stale: the "From Discord" `!council` method below is retired — the ChemAI bot was deleted 2026-08-22.**
 
 AI Council is a structured debate engine. Ask a question, and 4 AI models (Gemini, Claude, Grok, GPT) independently answer it, critique each other's positions, and produce a synthesized final answer.
 
@@ -82,18 +82,20 @@ Each AI posts as its own bot in `#ai-council`. Round 1 creates a new thread with
 
 ### Web Frontend
 
-After starting a debate, you get a session ID. View the full transcript at:
+Starting a debate opens the session page. The transcript is also at:
 
 ```
 https://aicouncil-production-2677.up.railway.app/session.html?id=<sessionId>
 ```
 
 The web view shows:
-- All responses organized by round
+- The private premortem, the two debate rounds, and the synthesis
+- Each member's stated confidence, when the reply included one
+- A debate-health flag once both debate rounds have at least two confidence numbers
 - Model used for each response
 - Response time per call
 - Token counts (input/output) per response
-- Estimated cost per response and total session cost
+- Estimated cost per response and total session cost (token rates only; search-tool fees are extra)
 
 The page auto-refreshes while the debate is in progress.
 
@@ -105,11 +107,26 @@ Visit the web UI homepage to see a list of all past debates with their status, d
 
 The four members are Gemini, Claude, Grok and GPT. The exact model each one runs changes over time; the current list is in CLAUDE.md → Models (source of truth: `src/lib/llm-client.ts`).
 
-All 4 models have web search enabled, so they can look up current information when answering.
+Round 1, critique, and synthesis can search the web. The premortem does not.
 
 ## Cost
 
-Costs depend on the current models, which are newer and pricier than the ones this guide first described, so older per-debate estimates no longer apply. Per-round and total session costs are shown on the web frontend.
+Each member calls that provider's API with an API key. Usage is metered on the API account (per token, plus search fees). A ChatGPT, Claude, Gemini, or Grok chat allowance is not what these debates spend.
+
+A paid plan can cover part of that API bill only after you claim its API credit onto the same account as the key. The calls are still metered, and a used-up credit does not fall back onto the chat plan.
+
+| Plan | API credit it can add |
+|---|---|
+| ChatGPT Plus | None |
+| ChatGPT Pro | $100, $200, or $500 a month, matching the tier |
+| ChatGPT Business | $20 or $100 per paid seat, capped at $500 a workspace |
+| Claude Pro | None |
+| Claude Max / Ultra | $100 / $200 a month |
+| Claude Team | Up to $500 a month |
+| Google AI Pro / Ultra | $10 a month, or $40 / $100 on Ultra |
+| X / Grok plan | API access only. Tokens are prepaid credits or an invoice, not the weekly Grok and Cursor pool |
+
+Costs depend on the current models. Per-round and total session costs on the web page are token estimates. They do not include search-tool fees.
 
 ## Limitations
 
@@ -123,8 +140,9 @@ Costs depend on the current models, which are newer and pricier than the ones th
 
 | Problem | Solution |
 |---|---|
-| Debate stuck on "pending" | Check `#ai-council` — it may still be running. The web page auto-refreshes every 3 seconds. |
-| One AI didn't respond | If one AI fails, the debate may stop at that point. Check the web frontend for error messages. |
+| "Failed to load sessions" or `TypeError: fetch failed` | The API is up (`/health` can still say ok) but Supabase is not. A paused project loses its hostname. Restore project `fkaawrrlhxcmzhhvgdmf`; do not create a new one. |
+| Debate stuck on "pending" | Check `#ai-council` — it may still be running. The session page auto-refreshes every 3 seconds. |
+| One AI didn't respond | The debate continues with whoever answered. The synthesis says who was missing. |
 | "Session not found" on web | Double-check the session ID in the URL. IDs are UUIDs like `fd972e03-db56-4158-9cac-9384c91e2620`. |
 | No Discord posts | The debate still runs and stores results in the database. Check the web frontend instead. |
 | `/council` not recognized | Make sure `~/.claude/commands/council.md` exists. It's a global Claude Code command. |

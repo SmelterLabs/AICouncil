@@ -1,6 +1,13 @@
 import { batch, task, tasks } from "@trigger.dev/sdk/v3";
-import { getChairmanCounts, insertRound, updateSession } from "../../lib/db";
-import { CouncilMember } from "../../lib/types";
+import { getChairmanCounts, getSession, insertRound, updateSession } from "../../lib/db";
+import {
+  computeDispersionDiagnostic,
+  formatDiagnosticForDiscord,
+  parseConfidence,
+  recoverPeerMapping,
+  sanitizePremortem,
+} from "../../lib/debate-health";
+import { CouncilMember, CouncilRound } from "../../lib/types";
 import { callGemini } from "./call-gemini";
 import { callClaude } from "./call-claude";
 import { callGrok } from "./call-grok";
@@ -42,137 +49,6 @@ function shuffleArray<T>(array: T[]): T[] {
   return a;
 }
 
-// Extract calibrated confidence (0–10) from a model response.
-// Matches "CONFIDENCE: N" or "UPDATED CONFIDENCE: N" (case-insensitive).
-// Returns null if no valid confidence value is present.
-function parseConfidence(text: string): number | null {
-  const match = text.match(/(?:UPDATED\s+)?CONFIDENCE:\s*(\d{1,2})/i);
-  if (!match) return null;
-  const n = parseInt(match[1], 10);
-  if (isNaN(n) || n < 0 || n > 10) return null;
-  return n;
-}
-
-// Extract only the PREMORTEM 1/2/3 lines from a model response. Some models
-// over-complete the premortem call by also drafting a full answer; this
-// sanitizer bounds the leakage into Round 1 by keeping ONLY the premortem
-// lines. If no premortem lines match, returns empty string (the orchestrator
-// treats empty premortem as graceful degradation, not a failure).
-function sanitizePremortem(text: string): string {
-  if (!text) return "";
-  const lines = text.split(/\r?\n/);
-  const kept: string[] = [];
-  for (const line of lines) {
-    if (/^\s*(?:\*\*)?PREMORTEM\s+[123]\s*(?:\*\*)?\s*:/i.test(line)) {
-      kept.push(line.trim());
-    }
-  }
-  return kept.join("\n");
-}
-
-// Compute the confidence dispersion diagnostic. Mirrors the Hermes-Council
-// design: compares pre-critique (Round 1) vs post-critique (Round 2) mean +
-// dispersion across debaters. Healthy debate surfaces doubt (mean drops,
-// dispersion holds or widens). Groupthink shows the opposite (mean rises,
-// dispersion narrows — members anchored to a confident voice instead of
-// evaluating on merit). Casey's recent failure (Gemini revising toward
-// Claude's hallucinated answer) is the canonical groupthink pattern.
-interface DispersionDiagnostic {
-  flag: "healthy" | "mixed" | "groupthink" | "insufficient";
-  emoji: string;
-  description: string;
-  r1Mean: number;
-  r2Mean: number;
-  r1Stddev: number;
-  r2Stddev: number;
-  r1Count: number;
-  r2Count: number;
-}
-
-function computeStats(values: number[]): { mean: number; stddev: number } {
-  if (values.length === 0) return { mean: 0, stddev: 0 };
-  const mean = values.reduce((a, b) => a + b, 0) / values.length;
-  const variance =
-    values.reduce((sum, v) => sum + (v - mean) ** 2, 0) / values.length;
-  return { mean, stddev: Math.sqrt(variance) };
-}
-
-function computeDispersionDiagnostic(
-  r1Values: number[],
-  r2Values: number[]
-): DispersionDiagnostic {
-  const r1 = computeStats(r1Values);
-  const r2 = computeStats(r2Values);
-
-  if (r1Values.length < 2 || r2Values.length < 2) {
-    return {
-      flag: "insufficient",
-      emoji: "⚪",
-      description:
-        "Insufficient confidence data for diagnostic (need ≥2 confidence readings per round).",
-      r1Mean: r1.mean,
-      r2Mean: r2.mean,
-      r1Stddev: r1.stddev,
-      r2Stddev: r2.stddev,
-      r1Count: r1Values.length,
-      r2Count: r2Values.length,
-    };
-  }
-
-  const meanDelta = r2.mean - r1.mean;
-  const stddevDelta = r2.stddev - r1.stddev;
-
-  // 🟢 Healthy: mean dropped + dispersion held or widened.
-  if (meanDelta < -0.1 && stddevDelta >= -0.2) {
-    return {
-      flag: "healthy",
-      emoji: "🟢",
-      description:
-        "Healthy debate — peer review surfaced doubt and members did not converge prematurely.",
-      r1Mean: r1.mean,
-      r2Mean: r2.mean,
-      r1Stddev: r1.stddev,
-      r2Stddev: r2.stddev,
-      r1Count: r1Values.length,
-      r2Count: r2Values.length,
-    };
-  }
-
-  // 🔴 Groupthink warning: mean rose AND dispersion narrowed.
-  if (meanDelta > 0.1 && stddevDelta < -0.3) {
-    return {
-      flag: "groupthink",
-      emoji: "🔴",
-      description:
-        "Possible groupthink — confidence rose AND dispersion narrowed. Members may have anchored to a confident voice rather than evaluated on merit. Treat the verdict with extra skepticism.",
-      r1Mean: r1.mean,
-      r2Mean: r2.mean,
-      r1Stddev: r1.stddev,
-      r2Stddev: r2.stddev,
-      r1Count: r1Values.length,
-      r2Count: r2Values.length,
-    };
-  }
-
-  // 🟡 Mixed signal
-  return {
-    flag: "mixed",
-    emoji: "🟡",
-    description:
-      "Mixed signal — debate did not cleanly converge or fail. Treat the verdict with normal caution.",
-    r1Mean: r1.mean,
-    r2Mean: r2.mean,
-    r1Stddev: r1.stddev,
-    r2Stddev: r2.stddev,
-    r1Count: r1Values.length,
-    r2Count: r2Values.length,
-  };
-}
-
-function formatDiagnosticForDiscord(d: DispersionDiagnostic): string {
-  return `${d.emoji} **Debate Health Diagnostic**\n\n${d.description}\n\nRound 1 (initial): mean **${d.r1Mean.toFixed(1)}**, spread **±${d.r1Stddev.toFixed(1)}** (n=${d.r1Count})\nRound 2 (post-critique): mean **${d.r2Mean.toFixed(1)}**, spread **±${d.r2Stddev.toFixed(1)}** (n=${d.r2Count})`;
-}
-
 // Pick a chairman via rotation-with-recusal. Counts past completed sessions
 // where each candidate served as synthesizer; picks the candidate with the
 // lowest count to keep chairman duty evenly distributed. Random tie-breaker.
@@ -188,27 +64,78 @@ async function pickChairman(
 
 export const orchestrate = task({
   id: "council-orchestrate",
-  run: async (payload: OrchestratePayload) => {
+  maxDuration: 900,
+  retry: {
+    maxAttempts: 3,
+    factor: 2,
+    minTimeoutInMs: 2_000,
+    maxTimeoutInMs: 30_000,
+  },
+  run: async (payload: OrchestratePayload, { ctx }) => {
     const { sessionId, question, members } = payload;
     const startTime = Date.now();
     const channelId = process.env.COUNCIL_CHANNEL_ID;
 
     try {
-      // Update status to in_progress
-      await updateSession(sessionId, { status: "in_progress" });
+      const existing = await getSession(sessionId);
+      if (!existing) throw new Error(`Session ${sessionId} not found`);
+      if (existing.status === "completed" && existing.synthesis) {
+        return {
+          sessionId,
+          status: "completed" as const,
+          totalDurationMs: existing.total_duration_ms ?? 0,
+        };
+      }
+
+      const stored = new Map<string, CouncilRound>();
+      for (const round of existing.rounds) {
+        stored.set(`${round.round_number}:${round.member}`, round);
+      }
+      const row = (roundNumber: number, member: string) =>
+        stored.get(`${roundNumber}:${member}`);
+
+      await updateSession(sessionId, { status: "in_progress", error: "" });
 
       // ── Pick chairman (rotation-with-recusal) ──
       // For ≥3 members: chairman is recused from the debate; the other members debate.
       // For 2 members: both debate; one synthesizes (no recusal possible — too few voices).
       // For 1 member: degenerate — that member answers and synthesizes themself.
-      const chairman = await pickChairman(members);
+      // A retry reuses the chairman already written on the session.
+      let chairman: CouncilMember;
+      if (
+        existing.synthesizer &&
+        members.includes(existing.synthesizer as CouncilMember)
+      ) {
+        chairman = existing.synthesizer as CouncilMember;
+      } else {
+        chairman = await pickChairman(members);
+        await updateSession(sessionId, { synthesizer: chairman });
+      }
       const debaters: CouncilMember[] =
         members.length >= 3 ? members.filter((m) => m !== chairman) : members;
 
-      // Persist chairman early so the rotation counter increments cleanly even
-      // if synthesis later fails. (The rotation only counts completed sessions,
-      // so this is bookkeeping for observability, not for rotation correctness.)
-      await updateSession(sessionId, { synthesizer: chairman });
+      let threadId: string | undefined = existing.discord_thread_id ?? undefined;
+
+      async function postRound(
+        round: number,
+        member: CouncilMember,
+        content: string
+      ) {
+        if (!channelId) return;
+        if (round !== 1 && !threadId) return;
+        const discordResult = await tasks.triggerAndWait("council-post-discord", {
+          round,
+          member,
+          content,
+          sessionQuestion: question,
+          channelId,
+          threadId,
+        });
+        if (discordResult.ok) {
+          const discordOutput = discordResult.output as { threadId?: string };
+          if (discordOutput.threadId) threadId = discordOutput.threadId;
+        }
+      }
 
       // ── Round 0: Premortem (private to each debater) ──
       // Each debater independently imagines their eventual answer is wrong and
@@ -223,44 +150,54 @@ export const orchestrate = task({
 
 Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT write any content beyond the three PREMORTEM lines. You will produce your actual answer in a separate call after this one. Over-producing here breaks the protocol — the premortem must precede position-taking, not co-occur with it.`;
 
-      const premortemBatch = await batch.triggerByTaskAndWait(
-        debaters.map((member) => ({
-          task: TASK_MAP[member],
-          payload: {
-            prompt: premortemPrompt,
-            systemInstruction: premortemSystem,
-          },
-        }))
-      );
-
       const premortemResponses: Record<string, string> = {};
-      for (let i = 0; i < debaters.length; i++) {
-        const member = debaters[i];
-        const result = premortemBatch.runs[i];
-        if (!result.ok) {
-          // Premortem failure is non-fatal — proceed without it for that member.
-          premortemResponses[member] = "";
-          continue;
+      for (const member of debaters) {
+        const existingPremortem = row(0, member);
+        if (existingPremortem) {
+          premortemResponses[member] = sanitizePremortem(existingPremortem.response);
         }
-        // Store sanitized version (PREMORTEM lines only) for Round 1 prompt,
-        // but persist the full raw response in the DB for inspection. Some
-        // models over-complete the premortem call by drafting a full answer;
-        // we keep their raw output as evidence but only feed the PREMORTEM
-        // lines forward so position-taking happens in Round 1, not here.
-        premortemResponses[member] = sanitizePremortem(result.output.response);
-        await insertRound(
-          sessionId,
-          0,
-          member,
-          "premortem",
-          premortemPrompt,
-          result.output.response,
-          result.output.modelId,
-          result.output.durationMs,
-          result.output.inputTokens,
-          result.output.outputTokens,
-          null
+      }
+      const needPremortem = debaters.filter((member) => !(member in premortemResponses));
+      if (needPremortem.length > 0) {
+        const premortemBatch = await batch.triggerByTaskAndWait(
+          needPremortem.map((member) => ({
+            task: TASK_MAP[member],
+            payload: {
+              prompt: premortemPrompt,
+              systemInstruction: premortemSystem,
+              search: false,
+            },
+          }))
         );
+
+        for (let i = 0; i < needPremortem.length; i++) {
+          const member = needPremortem[i];
+          const result = premortemBatch.runs[i];
+          if (!result.ok) {
+            // Premortem failure is non-fatal — proceed without it for that member.
+            premortemResponses[member] = "";
+            continue;
+          }
+          // Store sanitized version (PREMORTEM lines only) for Round 1 prompt,
+          // but persist the full raw response in the DB for inspection. Some
+          // models over-complete the premortem call by drafting a full answer;
+          // we keep their raw output as evidence but only feed the PREMORTEM
+          // lines forward so position-taking happens in Round 1, not here.
+          premortemResponses[member] = sanitizePremortem(result.output.response);
+          await insertRound(
+            sessionId,
+            0,
+            member,
+            "premortem",
+            premortemPrompt,
+            result.output.response,
+            result.output.modelId,
+            result.output.durationMs,
+            result.output.inputTokens,
+            result.output.outputTokens,
+            null
+          );
+        }
       }
 
       // ── Round 1: Debaters answer independently (with private premortem context) ──
@@ -271,76 +208,62 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
         return `Question: ${question}\n\n${premortemContext}Before answering, search the web for any factual claims you intend to make. Do not answer from training data alone unless you have verified the question does not reference current or user-specific information.\n\nProvide your independent answer in this exact format:\n\nANSWER:\n<your answer — matter of fact, concise, no pontification>\n\nCONFIDENCE: <integer 0-10, your calibrated confidence in your answer>\n\nEVIDENCE THAT WOULD CHANGE MY ANSWER:\n<one specific piece of evidence that, if true, would shift your answer>`;
       };
 
-      const round1Prompts: Record<string, string> = {};
-      const round1Batch = await batch.triggerByTaskAndWait(
-        debaters.map((member) => {
-          const prompt = buildRound1Prompt(member);
-          round1Prompts[member] = prompt;
-          return {
-            task: TASK_MAP[member],
-            payload: {
-              prompt,
-              systemInstruction: DEBATE_SYSTEM,
-            },
-          };
-        })
-      );
-
-      // Store Round 1 and collect responses
       const round1Responses: Record<string, string> = {};
-      let threadId: string | undefined;
-
-      for (let i = 0; i < debaters.length; i++) {
-        const member = debaters[i];
-        const result = round1Batch.runs[i];
-
-        if (!result.ok) {
-          throw new Error(
-            `Round 1 failed for ${member}: ${JSON.stringify(result.error)}`
-          );
-        }
-
-        round1Responses[member] = result.output.response;
-        const round1Confidence = parseConfidence(result.output.response);
-
-        await insertRound(
-          sessionId,
-          1,
-          member,
-          "answer",
-          round1Prompts[member],
-          result.output.response,
-          result.output.modelId,
-          result.output.durationMs,
-          result.output.inputTokens,
-          result.output.outputTokens,
-          round1Confidence
+      for (const member of debaters) {
+        const existingAnswer = row(1, member);
+        if (existingAnswer) round1Responses[member] = existingAnswer.response;
+      }
+      const round1Failed: string[] = [];
+      const needRound1 = debaters.filter((member) => !row(1, member));
+      if (needRound1.length > 0) {
+        const round1Prompts: Record<string, string> = {};
+        const round1Batch = await batch.triggerByTaskAndWait(
+          needRound1.map((member) => {
+            const prompt = buildRound1Prompt(member);
+            round1Prompts[member] = prompt;
+            return {
+              task: TASK_MAP[member],
+              payload: {
+                prompt,
+                systemInstruction: DEBATE_SYSTEM,
+              },
+            };
+          })
         );
 
-        // Post to Discord (sequential — first creates thread, rest post to it)
-        if (channelId) {
-          const discordResult = await tasks.triggerAndWait(
-            "council-post-discord",
-            {
-              round: 1,
-              member,
-              content: result.output.response,
-              sessionQuestion: question,
-              channelId,
-              threadId,
-            }
-          );
-
-          if (discordResult.ok) {
-            const discordOutput = discordResult.output as {
-              threadId: string;
-            };
-            threadId = discordOutput.threadId;
+        for (let i = 0; i < needRound1.length; i++) {
+          const member = needRound1[i];
+          const result = round1Batch.runs[i];
+          if (!result.ok) {
+            round1Failed.push(member);
+            continue;
           }
+
+          round1Responses[member] = result.output.response;
+          await insertRound(
+            sessionId,
+            1,
+            member,
+            "answer",
+            round1Prompts[member],
+            result.output.response,
+            result.output.modelId,
+            result.output.durationMs,
+            result.output.inputTokens,
+            result.output.outputTokens,
+            parseConfidence(result.output.response)
+          );
+          await postRound(1, member, result.output.response);
         }
       }
 
-      // Save thread ID
+      const answering = debaters.filter((member) => round1Responses[member]);
+      if (answering.length === 0) {
+        throw new Error(
+          `Round 1 failed for every debater: ${round1Failed.join(", ")}`
+        );
+      }
+
       if (threadId) {
         await updateSession(sessionId, { discordThreadId: threadId });
       }
@@ -350,14 +273,29 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
       // peers as Response A/B/C with a per-reviewer-randomized mapping. Identity
       // anonymization reduces sycophancy-driven belief shifts (96% IBC reduction
       // measured on prompt-level anonymization in arxiv 2510.07517).
-      const round2Prompts: Record<string, string> = {};
       const round2Responses: Record<string, string> = {};
       const round2Mappings: Record<string, Record<string, string>> = {}; // reviewer -> { A: peerName, B: peerName, ... }
+      const round2Failed: string[] = [];
 
-      if (debaters.length >= 2) {
+      for (const member of answering) {
+        const existingCritique = row(2, member);
+        if (!existingCritique) continue;
+        round2Responses[member] = existingCritique.response;
+        round2Mappings[member] = recoverPeerMapping(
+          existingCritique.prompt,
+          round1Responses
+        );
+      }
+
+      const needRound2 =
+        answering.length >= 2
+          ? answering.filter((member) => !row(2, member))
+          : [];
+      if (needRound2.length > 0) {
+        const round2Prompts: Record<string, string> = {};
         const round2Batch = await batch.triggerByTaskAndWait(
-          debaters.map((member) => {
-            const peers = debaters.filter((m) => m !== member);
+          needRound2.map((member) => {
+            const peers = answering.filter((m) => m !== member);
             const shuffledPeers = shuffleArray(peers);
             const labels = ["A", "B", "C", "D"].slice(0, shuffledPeers.length);
 
@@ -387,19 +325,16 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
           })
         );
 
-        for (let i = 0; i < debaters.length; i++) {
-          const member = debaters[i];
+        for (let i = 0; i < needRound2.length; i++) {
+          const member = needRound2[i];
           const result = round2Batch.runs[i];
 
           if (!result.ok) {
-            throw new Error(
-              `Round 2 failed for ${member}: ${JSON.stringify(result.error)}`
-            );
+            round2Failed.push(member);
+            continue;
           }
 
           round2Responses[member] = result.output.response;
-          const round2Confidence = parseConfidence(result.output.response);
-
           await insertRound(
             sessionId,
             2,
@@ -411,20 +346,9 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
             result.output.durationMs,
             result.output.inputTokens,
             result.output.outputTokens,
-            round2Confidence
+            parseConfidence(result.output.response)
           );
-
-          // Post to Discord
-          if (channelId && threadId) {
-            await tasks.triggerAndWait("council-post-discord", {
-              round: 2,
-              member,
-              content: result.output.response,
-              sessionQuestion: question,
-              channelId,
-              threadId,
-            });
-          }
+          await postRound(2, member, result.output.response);
         }
       }
 
@@ -439,7 +363,7 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
         response: string;
       }> = [];
 
-      for (const member of debaters) {
+      for (const member of answering) {
         allRoundsData.push({
           round: 1,
           member,
@@ -447,7 +371,7 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
           response: round1Responses[member],
         });
       }
-      for (const member of debaters) {
+      for (const member of answering) {
         if (round2Responses[member]) {
           const mapping = round2Mappings[member];
           const mappingNote = mapping
@@ -469,86 +393,73 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
         }
       }
 
-      const synthesisResult = await tasks.triggerAndWait(
-        "council-synthesize",
-        {
+      const gaps: string[] = [];
+      if (round1Failed.length > 0) {
+        gaps.push(`No Round 1 answer from: ${round1Failed.join(", ")}.`);
+      }
+      if (round2Failed.length > 0) {
+        gaps.push(`No Round 2 critique from: ${round2Failed.join(", ")}.`);
+      }
+
+      const priorSynthesis = row(3, chairman);
+      let synthesisText: string;
+      if (priorSynthesis) {
+        synthesisText = priorSynthesis.response;
+      } else {
+        const synthesisResult = await tasks.triggerAndWait("council-synthesize", {
           question,
           allRounds: allRoundsData,
           synthesizer: chairman,
-        }
-      );
+          gaps,
+        });
 
-      if (!synthesisResult.ok) {
-        throw new Error(
-          `Synthesis failed: ${JSON.stringify(synthesisResult.error)}`
+        if (!synthesisResult.ok) {
+          throw new Error(
+            `Synthesis failed: ${JSON.stringify(synthesisResult.error)}`
+          );
+        }
+
+        const synthesisOutput = synthesisResult.output as {
+          synthesis: string;
+          modelId: string;
+          durationMs: number;
+          prompt: string;
+          inputTokens?: number;
+          outputTokens?: number;
+        };
+        synthesisText = synthesisOutput.synthesis;
+
+        await insertRound(
+          sessionId,
+          3,
+          chairman,
+          "synthesize",
+          synthesisOutput.prompt,
+          synthesisOutput.synthesis,
+          synthesisOutput.modelId,
+          synthesisOutput.durationMs,
+          synthesisOutput.inputTokens,
+          synthesisOutput.outputTokens,
+          parseConfidence(synthesisOutput.synthesis)
         );
-      }
 
-      const synthesisOutput = synthesisResult.output as {
-        synthesis: string;
-        modelId: string;
-        durationMs: number;
-        prompt: string;
-        inputTokens?: number;
-        outputTokens?: number;
-      };
+        await postRound(3, chairman, synthesisOutput.synthesis);
 
-      const synthesisConfidence = parseConfidence(synthesisOutput.synthesis);
-
-      await insertRound(
-        sessionId,
-        3,
-        chairman,
-        "synthesize",
-        synthesisOutput.prompt,
-        synthesisOutput.synthesis,
-        synthesisOutput.modelId,
-        synthesisOutput.durationMs,
-        synthesisOutput.inputTokens,
-        synthesisOutput.outputTokens,
-        synthesisConfidence
-      );
-
-      // Post synthesis to Discord
-      if (channelId && threadId) {
-        await tasks.triggerAndWait("council-post-discord", {
-          round: 3,
-          member: chairman,
-          content: synthesisOutput.synthesis,
-          sessionQuestion: question,
-          channelId,
-          threadId,
-        });
-      }
-
-      // ── Compute and post confidence dispersion diagnostic ──
-      // Healthy debate: mean confidence drops + dispersion holds/widens.
-      // Groupthink warning: mean confidence rises + dispersion narrows.
-      const r1Confidences: number[] = [];
-      const r2Confidences: number[] = [];
-      for (const member of debaters) {
-        const r1c = parseConfidence(round1Responses[member]);
-        if (r1c !== null) r1Confidences.push(r1c);
-        if (round2Responses[member]) {
-          const r2c = parseConfidence(round2Responses[member]);
-          if (r2c !== null) r2Confidences.push(r2c);
+        const r1Confidences: number[] = [];
+        const r2Confidences: number[] = [];
+        for (const member of answering) {
+          const r1c = parseConfidence(round1Responses[member]);
+          if (r1c !== null) r1Confidences.push(r1c);
+          if (round2Responses[member]) {
+            const r2c = parseConfidence(round2Responses[member]);
+            if (r2c !== null) r2Confidences.push(r2c);
+          }
         }
-      }
-      const diagnostic = computeDispersionDiagnostic(
-        r1Confidences,
-        r2Confidences
-      );
-      const diagnosticText = formatDiagnosticForDiscord(diagnostic);
-
-      if (channelId && threadId) {
-        await tasks.triggerAndWait("council-post-discord", {
-          round: 3,
-          member: chairman,
-          content: diagnosticText,
-          sessionQuestion: question,
-          channelId,
-          threadId,
-        });
+        const diagnostic = computeDispersionDiagnostic(
+          r1Confidences,
+          r2Confidences
+        );
+        await postRound(3, chairman, formatDiagnosticForDiscord(diagnostic));
       }
 
       // ── Complete ──
@@ -556,18 +467,26 @@ Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT wr
       await updateSession(sessionId, {
         status: "completed",
         synthesizer: chairman,
-        synthesis: synthesisOutput.synthesis,
+        synthesis: synthesisText,
         totalDurationMs,
+        error: "",
       });
 
       return { sessionId, status: "completed", totalDurationMs };
     } catch (error) {
       const errorMessage =
         error instanceof Error ? error.message : String(error);
-      await updateSession(sessionId, {
-        status: "failed",
-        error: errorMessage,
-      });
+      const maxAttempts = ctx.run.maxAttempts ?? 1;
+      if (ctx.attempt.number >= maxAttempts) {
+        try {
+          await updateSession(sessionId, {
+            status: "failed",
+            error: errorMessage,
+          });
+        } catch (writeError) {
+          console.error("Failed to record session failure:", writeError);
+        }
+      }
       throw error;
     }
   },
