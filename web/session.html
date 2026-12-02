@@ -28,7 +28,17 @@
 
       try {
         const res = await fetch(`${API}/council/${sessionId}`);
-        if (!res.ok) throw new Error('Session not found');
+        if (!res.ok) {
+          const text = await res.text();
+          let message = 'Session not found';
+          try {
+            const body = JSON.parse(text);
+            if (body && body.error) message = body.error;
+          } catch {
+            if (text) message = text;
+          }
+          throw new Error(message);
+        }
 
         const session = await res.json();
         renderSession(session);
@@ -70,7 +80,9 @@
 
     function renderSession(session) {
       const container = document.getElementById('content');
-      const date = new Date(session.created_at).toLocaleString();
+      const date = new Date(session.created_at).toLocaleString('en-US', {
+        timeZone: 'America/Chicago',
+      });
       const members = JSON.parse(session.members).join(', ');
       const duration = session.total_duration_ms
         ? `${(session.total_duration_ms / 1000).toFixed(1)}s`
@@ -120,7 +132,23 @@
         roundGroups[round.round_number].push(round);
       }
 
-      const roundLabels = { 1: 'Round 1 — Independent Answers', 2: 'Round 2 — Critique', 3: 'Round 3 — Synthesis' };
+      const roundLabels = {
+        0: 'Premortem — private to each member',
+        1: 'Round 1 — Independent Answers',
+        2: 'Round 2 — Anonymized Critique',
+        3: 'Round 3 — Synthesis',
+      };
+
+      if (session.diagnostic && (session.status === 'completed' || session.diagnostic.flag !== 'insufficient')) {
+        const d = session.diagnostic;
+        html += `
+          <div class="diagnostic diagnostic-${d.flag}">
+            <div class="diagnostic-title">Debate health: ${escapeHtml(d.flag)}</div>
+            <div>${escapeHtml(d.description)}</div>
+            <div class="diagnostic-stats">Round 1 mean ${d.r1Mean.toFixed(1)} ± ${d.r1Stddev.toFixed(1)} (n=${d.r1Count}) · Round 2 mean ${d.r2Mean.toFixed(1)} ± ${d.r2Stddev.toFixed(1)} (n=${d.r2Count})</div>
+          </div>
+        `;
+      }
 
       for (const [num, rounds] of Object.entries(roundGroups)) {
         const isSynthesis = num === '3';
@@ -141,12 +169,15 @@
             : '';
           const roundCost = estimateCost(round.model_id, round.input_tokens, round.output_tokens);
           const costInfo = roundCost !== null ? ` &middot; ~$${roundCost.toFixed(4)}` : '';
+          const confidenceInfo = round.confidence != null
+            ? ` &middot; confidence ${round.confidence}/10`
+            : '';
 
           html += `
             <div class="${cardClass}">
               <div class="member-label ${memberClass}">${label}</div>
               <div class="response">${escapeHtml(round.response)}</div>
-              <div class="duration">${round.model_id} &middot; ${secs}s${tokenInfo}${costInfo}</div>
+              <div class="duration">${round.model_id} &middot; ${secs}s${tokenInfo}${costInfo}${confidenceInfo}</div>
             </div>
           `;
         }

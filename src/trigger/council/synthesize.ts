@@ -14,6 +14,7 @@ interface SynthesizePayload {
   question: string;
   allRounds: RoundData[];
   synthesizer: CouncilMember;
+  gaps?: string[];
 }
 
 const SYNTHESIS_SYSTEM = `You are the chairman of a debate between several AI models. You did not participate in the debate. Your job is to produce a structured synthesis — a map of what the council established, what it failed to establish, and what should be trusted from the debate.
@@ -26,9 +27,15 @@ Bring your own perspective through the synthesis structure, not by inserting an 
 
 function buildSynthesisPrompt(
   question: string,
-  allRounds: RoundData[]
+  allRounds: RoundData[],
+  gaps: string[] = []
 ): string {
   let prompt = `Original question: ${question}\n\n`;
+  if (gaps.length > 0) {
+    prompt += `Missing contributions (these members produced no usable text for that phase; do not invent it):\n`;
+    for (const gap of gaps) prompt += `- ${gap}\n`;
+    prompt += `\n`;
+  }
   prompt += `Below is the full debate transcript:\n\n`;
 
   for (const round of allRounds) {
@@ -52,7 +59,11 @@ export const synthesize = task({
   run: async (payload: SynthesizePayload) => {
     const start = Date.now();
     const client = createLLMClient(payload.synthesizer);
-    const prompt = buildSynthesisPrompt(payload.question, payload.allRounds);
+    const prompt = buildSynthesisPrompt(
+      payload.question,
+      payload.allRounds,
+      payload.gaps
+    );
     const result = await traceLLM(
       `council-synthesize-${payload.synthesizer}`,
       () => client.generate(prompt, SYNTHESIS_SYSTEM),

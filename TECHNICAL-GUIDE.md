@@ -74,7 +74,7 @@ Uses Supabase free tier as a shared cloud database. Both the Express server (Rai
 
 Production is the personal Russell organization's project `fkaawrrlhxcmzhhvgdmf` (provider display name: UNICOM Target Qualifier), also consumed by the older qualifier app. Do not confuse it with the separate active UTQ project `djbipzfrrgxerpcvwvoz`. The canonical modern service-role key is BWS AI Keys `SUPABASE_SECRET_KEY_AICOUNCIL`, record `06b3be08-bd55-44c2-b4c5-b4f100228101`; inject it as `SUPABASE_SERVICE_ROLE_KEY` in Railway, Trigger prod and local `.env`. Never substitute a JWT-signing rotation for this modern API key.
 
-A paused free project can lose DNS and report an empty key list. With explicit restoration authority, verify ownership/free plan and supported restore versions before the provider's paused-project resume; never recreate/migrate the database as a recovery shortcut. Verify existing sessions via `GET /council?limit=1` and `GET /council/:id`, not the shallow `/health`. New `POST /council` debates incur model usage and Discord posts, so are not a free smoke test. Recovery evidence and exact deployed commit are in `journal/2026-10-27-database-recovery.md`.
+A paused free project goes `INACTIVE` and its hostname (`<ref>.supabase.co`) returns NXDOMAIN. `/health` still returns 200, because it never touches the database. `GET /council` and `POST /council` then fail; before 2026-12-01 an unhandled rejection on the list route could also restart the API process. Restore with the management API `POST /v1/projects/{ref}/restore` (the project stays on the free plan). Do not create a replacement project. Verify with `GET /council?limit=1`, not `/health`. New `POST /council` debates spend model usage and post to Discord, so they are not a free smoke test. The 2026-10-27 recovery is in `journal/2026-10-27-database-recovery.md`. On 2026-12-01 the same project was `INACTIVE` again and was restored the same way.
 
 No initialization step required — the Supabase client connects on first use. All db functions in `src/lib/db.ts` are async.
 
@@ -95,7 +95,9 @@ Factory function `createLLMClient(member)` returns the appropriate client. Model
 - Grok: `grok-4.7` — still the latest flagship. xAI API via `openai` SDK with `baseURL: "https://api.x.ai/v1"`, Responses API with `web_search` tool.
 - GPT: `gpt-6.2-astra` — OpenAI Responses API with `web_search` (migrated off `web_search_preview` with the model change). Each call is a single turn, so the system prompt stays in top-level `instructions`, which GPT-6.2 treats as guidance for the current request.
 
-All models have real-time web search always enabled. The models decide when to actually search based on the question — no manual toggling needed. Grok and GPT both use the `openai` npm package (xAI's API is OpenAI-compatible).
+Round 1, Round 2, and synthesis attach each provider's web search tool. The premortem call passes `search: false`, because that prompt forbids search and an attached tool was making models search and draft the answer anyway. Grok and GPT both use the `openai` npm package (xAI's API is OpenAI-compatible).
+
+Billing is the provider API account behind each key (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `XAI_API_KEY`, `OPENAI_API_KEY`), metered per token. A ChatGPT, Claude, Gemini, or Grok consumer subscription is a different product and is not what these calls use.
 
 ### Token/Cost Tracking
 
@@ -296,6 +298,7 @@ The backend already supports the `members` array in `POST /council`. The slash c
 - **Gemini model**: The code uses `gemini-4-neon` (since 2026-12-01), a stable paid-tier-only model. History: `gemini-3.1-pro-preview` → `gemini-2.5-pro` after extended 503s in March 2026 → back to the 3.1 preview (42a2ca0, 2026-10-08) → Gemini 3.8 Flash (465b8ab) → Argon (49ae996, 2026-10-30) → Neon. The retry-limit setting above (`retryOptions: { attempts: 2 }`) still matters; if 503s return, fall back to another GA model (`gemini-4-hydrogen` for everyday work, `gemini-4-carbon` if Neon itself is the outage).
 - `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` must be set in BOTH `.env` (Express/Railway) AND Trigger.dev dashboard — both environments need database access
 - Discord threads have a 100-char name limit — `createThread()` truncates automatically
-- The orchestrator writes to Supabase after each round. A failed write throws and fails the session. The database is history, not a resume log: a retried `council-orchestrate` run starts from the premortem again and can hit the unique `(session_id, round_number, member)` constraint. `maxDuration` is 300 seconds.
+- The orchestrator writes to Supabase after each round. A failed write throws. A retried `council-orchestrate` run (3 attempts, `maxDuration` 900s) reuses the chairman and any round rows already stored, and only calls members who do not yet have that round. One member failing Round 1 or Round 2 no longer fails the session when someone else answered; the chairman is told who is missing. The session is marked `failed` only on the last attempt.
+- `GET /council` and `GET /council/:id` catch database errors and return JSON. A dead database does not have to take down the process. The list used to be an unhandled rejection.
 - Synthesizer rotation (pre-2026-05-26): the original implementation used `Date.now() % members.length` — effectively random. Replaced 2026-05-26 by rotation-with-recusal (lowest past synthesizer count wins; chairman recused from debating in ≥3-member councils). See CLAUDE.md → Key Patterns.
 - All db functions are async — always `await` them

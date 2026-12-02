@@ -10,8 +10,18 @@ export interface LLMResponse {
   outputTokens?: number;
 }
 
+export interface GenerateOptions {
+  // Premortem calls pass false. The prompt already forbids search, and
+  // leaving the tool attached makes models search and draft an answer anyway.
+  search?: boolean;
+}
+
 export interface LLMClient {
-  generate(prompt: string, systemInstruction: string): Promise<LLMResponse>;
+  generate(
+    prompt: string,
+    systemInstruction: string,
+    options?: GenerateOptions
+  ): Promise<LLMResponse>;
 }
 
 // Verified against provider docs 2026-12-01.
@@ -27,19 +37,20 @@ function createGeminiClient(): LLMClient {
   const ai = new GoogleGenAI({
     apiKey: process.env.GEMINI_API_KEY!,
     httpOptions: {
-      timeout: 120_000, // 2 min per request
+      timeout: 180_000, // search + thinking on Neon can exceed 2 min
       retryOptions: { attempts: 2 }, // 1 try + 1 retry (default is 5)
     },
   });
 
   return {
-    async generate(prompt, systemInstruction) {
+    async generate(prompt, systemInstruction, options) {
+      const search = options?.search !== false;
       const result = await ai.models.generateContent({
         model: GEMINI_MODEL,
         contents: prompt,
         config: {
           systemInstruction,
-          tools: [{ googleSearch: {} }],
+          ...(search ? { tools: [{ googleSearch: {} }] } : {}),
         },
       });
       const response = result.text ?? "";
@@ -67,13 +78,16 @@ function createClaudeClient(): LLMClient {
   const anthropic = new Anthropic();
 
   return {
-    async generate(prompt, systemInstruction) {
+    async generate(prompt, systemInstruction, options) {
+      const search = options?.search !== false;
       const message = await anthropic.messages.create({
         model: CLAUDE_MODEL,
         max_tokens: 16000,
         system: systemInstruction,
         messages: [{ role: "user", content: prompt }],
-        tools: [{ type: "web_search_20260209", name: "web_search" }],
+        ...(search
+          ? { tools: [{ type: "web_search_20260209" as const, name: "web_search" }] }
+          : {}),
       });
 
       const response = message.content
@@ -98,12 +112,13 @@ function createGrokClient(): LLMClient {
   });
 
   return {
-    async generate(prompt, systemInstruction) {
+    async generate(prompt, systemInstruction, options) {
+      const search = options?.search !== false;
       const response = await client.responses.create({
         model: GROK_MODEL,
         instructions: systemInstruction,
         input: prompt,
-        tools: [{ type: "web_search" as any }],
+        ...(search ? { tools: [{ type: "web_search" as any }] } : {}),
       });
       return {
         response: response.output_text,
@@ -121,14 +136,15 @@ function createGptClient(): LLMClient {
   });
 
   return {
-    async generate(prompt, systemInstruction) {
+    async generate(prompt, systemInstruction, options) {
+      const search = options?.search !== false;
       const response = await client.responses.create({
         model: GPT_MODEL,
         instructions: systemInstruction,
         input: prompt,
         // Current Responses tool. web_search_preview still works but lacks the
         // newer search controls (filters, external_web_access).
-        tools: [{ type: "web_search" }],
+        ...(search ? { tools: [{ type: "web_search" as const }] } : {}),
       });
       return {
         response: response.output_text,

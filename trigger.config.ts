@@ -7,7 +7,11 @@ export default defineConfig({
   runtime: "node",
   logLevel: "log",
   dirs: ["./src/trigger"],
-  maxDuration: 300,
+  // A full debate is premortem + two rounds + synthesis, and the current
+  // models spend time searching and thinking. 300s was ending the run
+  // before synthesis. Trigger retries then start over; the orchestrator
+  // resumes from rows already stored.
+  maxDuration: 900,
   telemetry: {
     instrumentations: [
       new AnthropicInstrumentation(),

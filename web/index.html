@@ -42,35 +42,42 @@
 
       if (!question) return;
 
+      const checked = [...document.querySelectorAll('.member-checkbox input:checked')].map(el => el.value);
+      if (checked.length === 0) {
+        showAlert('Select at least one member.', 'error');
+        return;
+      }
+
       btn.disabled = true;
       btn.textContent = 'Starting...';
 
       try {
-        const checked = [...document.querySelectorAll('.member-checkbox input:checked')].map(el => el.value);
-        const allMembers = ['gemini', 'claude', 'grok', 'gpt'];
-        const body = { question, triggeredBy: 'web' };
-        if (checked.length > 0 && checked.length < allMembers.length) {
-          body.members = checked;
-        }
-
         const res = await fetch(`${API}/council`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
+          body: JSON.stringify({ question, members: checked, triggeredBy: 'web' }),
         });
 
-        if (!res.ok) throw new Error(await res.text());
+        if (!res.ok) throw new Error(await readError(res));
 
         const data = await res.json();
-        showAlert(`Debate started! Session ID: ${data.sessionId}`, 'success');
-        textarea.value = '';
-        loadSessions();
+        window.location.href = `session.html?id=${encodeURIComponent(data.sessionId)}`;
       } catch (err) {
         showAlert(`Failed to start debate: ${err.message}`, 'error');
-      } finally {
         btn.disabled = false;
         btn.textContent = 'Start Debate';
       }
+    }
+
+    async function readError(res) {
+      const text = await res.text();
+      try {
+        const data = JSON.parse(text);
+        if (data && data.error) return data.error;
+      } catch {
+        // The body was not JSON.
+      }
+      return text || `HTTP ${res.status}`;
     }
 
     function showAlert(message, type) {
@@ -86,7 +93,7 @@
 
       try {
         const res = await fetch(`${API}/council?limit=20`);
-        if (!res.ok) throw new Error('Failed to load sessions');
+        if (!res.ok) throw new Error(await readError(res));
 
         const data = await res.json();
 
@@ -98,6 +105,7 @@
         container.innerHTML = data.sessions.map(s => {
           const date = new Date(s.created_at).toLocaleDateString('en-US', {
             month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
+            timeZone: 'America/Chicago',
           });
           const members = JSON.parse(s.members).join(', ');
           const duration = s.total_duration_ms
@@ -114,8 +122,12 @@
             </a>
           `;
         }).join('');
+
+        if (data.sessions.some(s => s.status === 'pending' || s.status === 'in_progress')) {
+          setTimeout(loadSessions, 5000);
+        }
       } catch (err) {
-        container.innerHTML = `<div class="alert">${err.message}</div>`;
+        container.innerHTML = `<div class="alert">${escapeHtml(err.message)}</div>`;
       }
     }
 

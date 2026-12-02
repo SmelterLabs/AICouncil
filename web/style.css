@@ -150,7 +150,8 @@ h2 {
   padding: 1rem 1.5rem;
   display: flex;
   justify-content: space-between;
-  align-items: center;
+  align-items: flex-start;
+  gap: 1rem;
   transition: background 0.15s;
 }
 
@@ -163,6 +164,10 @@ h2 {
   font-weight: 500;
   margin-bottom: 0.25rem;
   color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .session-meta {
@@ -270,6 +275,31 @@ h2 {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+.diagnostic {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 1rem 1.25rem;
+  margin-bottom: 1.5rem;
+}
+
+.diagnostic-title {
+  font-weight: 600;
+  margin-bottom: 0.35rem;
+  text-transform: capitalize;
+}
+
+.diagnostic-stats {
+  margin-top: 0.5rem;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.diagnostic-healthy { border-left: 3px solid var(--success); }
+.diagnostic-groupthink { border-left: 3px solid var(--error); }
+.diagnostic-mixed { border-left: 3px solid var(--warning); }
+.diagnostic-insufficient { border-left: 3px solid var(--text-secondary); }
 
 /* Loading */
 .loading {
