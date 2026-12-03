@@ -34,6 +34,18 @@ curl -X POST https://forge.tail3b3988.ts.net:8449/council \
   -d '{"question": "Your question here"}'
 ```
 
+## Choosing a Format
+
+Pick one on the home page, or put the mode first in the slash command (`/council deep Should I...`). From Hermes, the `council` skill does the same (`/council premortem ...`).
+
+| Format | Time | Use it for |
+|---|---|---|
+| Quick | about 3 min | A fast gut check. Short answers, one critique, no premortem. |
+| Standard | about 5 min | Most questions. The default. |
+| Deep | about 10 min | Decisions you can't afford to get wrong. Each model reasons a different way, then they reflect and map each other's assumptions. The result lists each model's best unique idea and what would prove it wrong. |
+| Forecast | about 7 min | Predictions and estimates. Every model gives a number before and after the critiques; the page shows them and the median. |
+| Premortem | about 4 min | A decision you've already made. Each model writes how it fails; the chair ranks the risks and says what to change. |
+
 ## Choosing Specific Members
 
 By default, all 4 AIs participate. You can run a debate with only specific members:
@@ -90,12 +102,12 @@ After starting a debate, you get a session ID. View the full transcript at:
 https://forge.tail3b3988.ts.net:8449/session.html?id=<sessionId>
 ```
 
-The web view shows:
-- All responses organized by round
-- Model used for each response
-- Response time per call
-- Token counts (input/output) per response
-- Estimated cost, on debates from before 2026-12-02 only
+The page puts the answer first (redesigned 2026-12-02):
+- The result: the chair's recommendation and its confidence out of 10
+- Where they disagreed, one line each, opening to the detail
+- A podium for each member showing its confidence before and after the critiques
+- Below that, the exchange in speaking order: opening answers, then critiques addressed to the member they answer
+- "Run details" at the bottom: model, seconds and token counts per call
 
 The page auto-refreshes while the debate is in progress.
 

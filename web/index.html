@@ -4,128 +4,133 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AI Council</title>
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
-  <div class="container">
-    <h1>AI Council</h1>
-    <p class="subtitle">Structured debates between LLMs</p>
+  <header class="wrap nav">
+    <a class="mark" href="index.html">AI <b>Council</b></a>
+    <nav class="nav-links"><a href="#past">All debates</a></nav>
+  </header>
 
-    <div class="debate-form">
-      <label for="question">Start a new debate</label>
-      <textarea id="question" placeholder="Ask a question for the council to debate..."></textarea>
-      <div class="member-select">
-        <span class="member-select-label">Members:</span>
-        <label class="member-checkbox"><input type="checkbox" value="gemini" checked> Gemini</label>
-        <label class="member-checkbox"><input type="checkbox" value="claude" checked> Claude</label>
-        <label class="member-checkbox"><input type="checkbox" value="grok" checked> Grok</label>
-        <label class="member-checkbox"><input type="checkbox" value="gpt" checked> GPT</label>
+  <main class="wrap">
+    <form class="ask" id="ask">
+      <div class="topic">
+        <label class="topic-tag" for="question">New debate</label>
+        <div class="topic-body">
+          <textarea id="question" placeholder="What should the council argue about?" required></textarea>
+        </div>
       </div>
-      <button class="btn btn-primary" id="startBtn" onclick="startDebate()">Start Debate</button>
-    </div>
+      <fieldset class="formats">
+        <legend>Format</legend>
+        <div class="format-row" id="formats"></div>
+        <p class="format-text" id="format-text"></p>
+      </fieldset>
+      <div class="ask-row">
+        <fieldset class="picks">
+          <legend>Who takes part. One of them sits out to chair when three or more debate.</legend>
+          <label class="pick" style="--c:var(--gemini)"><input type="checkbox" value="gemini" checked><span>Gemini<u></u></span></label>
+          <label class="pick" style="--c:var(--claude)"><input type="checkbox" value="claude" checked><span>Claude<u></u></span></label>
+          <label class="pick" style="--c:var(--grok)"><input type="checkbox" value="grok" checked><span>Grok<u></u></span></label>
+          <label class="pick" style="--c:var(--gpt)"><input type="checkbox" value="gpt" checked><span>GPT<u></u></span></label>
+        </fieldset>
+        <div class="ask-go">
+          <button class="btn" id="start" disabled>Start debate</button>
+          <small id="format-time">About 5 minutes</small>
+        </div>
+      </div>
+      <p class="ask-error" id="ask-error" hidden></p>
+    </form>
 
-    <div id="alert" style="display: none;"></div>
+    <section class="past" id="past">
+      <h2 class="caps">Past debates</h2>
+      <div id="list"></div>
+      <p class="empty" id="empty" hidden>No debates yet. Ask the council something above.</p>
+      <button class="more" id="more" hidden>Show older debates</button>
+    </section>
+  </main>
 
-    <h2>Recent Debates</h2>
-    <div id="sessions" class="session-list">
-      <div class="loading">Loading...</div>
-    </div>
-  </div>
-
+  <script src="council.js?v=4"></script>
   <script>
-    const API = window.location.origin;
+    const { name, color, esc } = Council;
+    const form = document.getElementById("ask");
+    const question = document.getElementById("question");
+    const start = document.getElementById("start");
+    const error = document.getElementById("ask-error");
+    const picked = () => [...form.querySelectorAll(".pick input:checked")].map((el) => el.value);
 
-    async function startDebate() {
-      const textarea = document.getElementById('question');
-      const btn = document.getElementById('startBtn');
-      const question = textarea.value.trim();
+    // Format picker, built from the shared list so the two pages agree.
+    const formats = document.getElementById("formats");
+    formats.innerHTML = Object.entries(Council.MODES).map(([key, m]) =>
+      `<label class="format"><input type="radio" name="mode" value="${key}"${key === "standard" ? " checked" : ""}><span><b>${esc(m.name)}</b><small>${esc(m.time.replace("About ", "").replace(" minutes", " min"))}</small></span></label>`).join("");
+    const mode = () => form.querySelector('input[name="mode"]:checked').value;
+    const showMode = () => {
+      const m = Council.MODES[mode()];
+      document.getElementById("format-text").textContent = m.text;
+      document.getElementById("format-time").textContent = m.time;
+      question.placeholder = mode() === "premortem" ? "Describe the decision or plan to stress-test" : "What should the council argue about?";
+    };
+    formats.addEventListener("change", showMode);
+    showMode();
 
-      if (!question) return;
+    const ready = () => { start.disabled = !question.value.trim() || !picked().length; };
+    form.addEventListener("input", ready);
 
-      btn.disabled = true;
-      btn.textContent = 'Starting...';
-
-      try {
-        const checked = [...document.querySelectorAll('.member-checkbox input:checked')].map(el => el.value);
-        const allMembers = ['gemini', 'claude', 'grok', 'gpt'];
-        const body = { question, triggeredBy: 'web' };
-        if (checked.length > 0 && checked.length < allMembers.length) {
-          body.members = checked;
-        }
-
-        const res = await fetch(`${API}/council`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
-
-        if (!res.ok) throw new Error(await res.text());
-
-        const data = await res.json();
-        showAlert(`Debate started! Session ID: ${data.sessionId}`, 'success');
-        textarea.value = '';
-        loadSessions();
-      } catch (err) {
-        showAlert(`Failed to start debate: ${err.message}`, 'error');
-      } finally {
-        btn.disabled = false;
-        btn.textContent = 'Start Debate';
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      start.disabled = true;
+      start.textContent = "Starting";
+      error.hidden = true;
+      const body = { question: question.value.trim(), triggeredBy: "web", mode: mode() };
+      if (picked().length < 4) body.members = picked();
+      const res = await fetch("/council", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+        .catch(() => null);
+      if (res && res.ok) {
+        location.href = `session.html?id=${(await res.json()).sessionId}`;
+        return;
       }
+      error.textContent = res
+        ? `The debate did not start. The service said: ${(await res.json().catch(() => ({}))).error || res.status}.`
+        : "The debate did not start: the council service did not answer. Check this device is on the tailnet and try again.";
+      error.hidden = false;
+      start.textContent = "Start debate";
+      ready();
+    });
+
+    const list = document.getElementById("list");
+    const more = document.getElementById("more");
+    let offset = 0;
+
+    function row(s) {
+      const members = JSON.parse(s.members);
+      const chair = s.synthesizer;
+      const running = s.status === "pending" || s.status === "in_progress";
+      const score = Council.splitSynthesis(s.synthesis).score;
+      const end = s.status === "failed" ? `<span class="tag bad">Did not finish</span>`
+        : running ? `<span class="tag live">On air</span>`
+        : score != null ? `${Council.confidenceBar(score)}Confidence ${score} of 10`
+        : "Finished";
+      const who = members.map((m) => `<i class="who-dot" style="--c:${color(m)}" title="${esc(name(m))}"></i>`).join("");
+      return `<a class="row${s.status === "failed" ? " failed" : ""}" href="session.html?id=${encodeURIComponent(s.id)}">
+        <time>${Council.when(s.created_at)}</time>
+        <div><h3>${esc(s.question)}</h3><p>${s.mode && s.mode !== "standard" && Council.MODES[s.mode] ? `<span class="tag">${esc(Council.MODES[s.mode].name)}</span> · ` : ""}${who} ${esc(members.map(name).join(", "))}${chair && s.status === "completed" ? ` · ${esc(name(chair))} chaired` : ""}</p></div>
+        <div class="row-end">${end}</div>
+      </a>`;
     }
 
-    function showAlert(message, type) {
-      const el = document.getElementById('alert');
-      el.className = type === 'success' ? 'alert alert-success' : 'alert';
-      el.textContent = message;
-      el.style.display = 'block';
-      setTimeout(() => { el.style.display = 'none'; }, 5000);
+    async function loadMore() {
+      const res = await fetch(`/council?limit=20&offset=${offset}`);
+      const data = await res.json();
+      list.insertAdjacentHTML("beforeend", data.sessions.map(row).join(""));
+      offset += data.sessions.length;
+      more.hidden = offset >= data.total;
+      document.getElementById("empty").hidden = data.total > 0;
     }
-
-    async function loadSessions() {
-      const container = document.getElementById('sessions');
-
-      try {
-        const res = await fetch(`${API}/council?limit=20`);
-        if (!res.ok) throw new Error('Failed to load sessions');
-
-        const data = await res.json();
-
-        if (data.sessions.length === 0) {
-          container.innerHTML = '<div class="empty">No debates yet. Start one above!</div>';
-          return;
-        }
-
-        container.innerHTML = data.sessions.map(s => {
-          const date = new Date(s.created_at).toLocaleDateString('en-US', {
-            month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
-          });
-          const members = JSON.parse(s.members).join(', ');
-          const duration = s.total_duration_ms
-            ? `${(s.total_duration_ms / 1000).toFixed(1)}s`
-            : '';
-
-          return `
-            <a href="session.html?id=${s.id}" class="session-card">
-              <div>
-                <div class="session-question">${escapeHtml(s.question)}</div>
-                <div class="session-meta">${date} &middot; ${members}${duration ? ` &middot; ${duration}` : ''}</div>
-              </div>
-              <span class="status status-${s.status}">${s.status.replace('_', ' ')}</span>
-            </a>
-          `;
-        }).join('');
-      } catch (err) {
-        container.innerHTML = `<div class="alert">${err.message}</div>`;
-      }
-    }
-
-    function escapeHtml(str) {
-      const div = document.createElement('div');
-      div.textContent = str;
-      return div.innerHTML;
-    }
-
-    loadSessions();
+    more.onclick = loadMore;
+    loadMore().catch(() => {
+      const empty = document.getElementById("empty");
+      empty.textContent = "The list of debates did not load. Check this device is on the tailnet, then reload.";
+      empty.hidden = false;
+    });
   </script>
 </body>
 </html>

@@ -3,169 +3,325 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Debate Session — AI Council</title>
-  <link rel="stylesheet" href="style.css">
+  <title>Debate · AI Council</title>
+  <link rel="stylesheet" href="style.css?v=4">
 </head>
 <body>
-  <div class="container">
-    <a href="index.html" class="back-link">&larr; Back to debates</a>
-    <div id="content">
-      <div class="loading">Loading debate...</div>
-    </div>
-  </div>
+  <header class="wrap nav">
+    <a class="mark" href="index.html">AI <b>Council</b></a>
+    <nav class="nav-links">
+      <a href="index.html#past">All debates</a>
+      <a class="btn" href="index.html">New debate</a>
+    </nav>
+  </header>
 
+  <main id="content">
+    <div class="wrap"><p class="empty">Loading the debate.</p></div>
+  </main>
+
+  <script src="council.js?v=4"></script>
   <script>
-    const API = window.location.origin;
-    const sessionId = new URLSearchParams(window.location.search).get('id');
+    const { name, color, esc, md } = Council;
+    const id = new URLSearchParams(location.search).get("id");
+    const content = document.getElementById("content");
+    let seen = "";
+    let observers = [];
 
-    async function loadSession() {
-      const container = document.getElementById('content');
-
-      if (!sessionId) {
-        container.innerHTML = '<div class="alert">No session ID provided.</div>';
-        return;
-      }
-
-      try {
-        const res = await fetch(`${API}/council/${sessionId}`);
-        if (!res.ok) throw new Error('Session not found');
-
-        const session = await res.json();
-        renderSession(session);
-
-        // Auto-refresh if still in progress
-        if (session.status === 'pending' || session.status === 'in_progress') {
-          setTimeout(loadSession, 3000);
-        }
-      } catch (err) {
-        container.innerHTML = `<div class="alert">${err.message}</div>`;
-      }
+    function fail(message) {
+      content.innerHTML = `<div class="wrap"><div class="notice bad"><span class="caps">Not found</span><p>${esc(message)} <a href="index.html#past">See all debates</a>.</p></div></div>`;
     }
 
-    const COST_RATES = {
-      'gemini-2.5-pro': { input: 1.25, output: 10.00 },
-      'claude-sonnet-4-6': { input: 3.00, output: 15.00 },
-      'grok-4': { input: 3.00, output: 15.00 },
-      'gpt-4o': { input: 2.50, output: 10.00 },
-      'gemini-3.8-flash': { input: 0.75, output: 3.75 },
-      'gemini-4-argon': { input: 2.00, output: 10.00 }, // launch price through 2026-11-30; $4/$20 from 2026-12-01
-      'claude-fable-5-2': { input: 8.00, output: 40.00 },
-      'claude-fable-5-1': { input: 10.00, output: 50.00 },
-      'grok-4.7': { input: 2.00, output: 6.00 },
-      'gpt-6-astra': { input: 10.00, output: 50.00 },
-    };
-
-    function estimateCost(modelId, inputTokens, outputTokens) {
-      const rates = COST_RATES[modelId];
-      if (!rates || inputTokens == null || outputTokens == null) return null;
-      return (inputTokens * rates.input + outputTokens * rates.output) / 1_000_000;
-    }
-
-    function formatTokens(n) {
-      if (n == null) return null;
-      return n.toLocaleString();
-    }
-
-    function renderSession(session) {
-      const container = document.getElementById('content');
-      const date = new Date(session.created_at).toLocaleString();
-      const members = JSON.parse(session.members).join(', ');
-      const duration = session.total_duration_ms
-        ? `${(session.total_duration_ms / 1000).toFixed(1)}s`
-        : 'In progress';
-
-      // Calculate total session tokens and cost
-      let totalCost = 0;
-      let totalInputTokens = 0;
-      let totalOutputTokens = 0;
-      let hasCostData = false;
-      let hasTokenData = false;
-      for (const round of session.rounds) {
-        const cost = estimateCost(round.model_id, round.input_tokens, round.output_tokens);
-        if (cost !== null) {
-          totalCost += cost;
-          hasCostData = true;
-        }
-        if (round.input_tokens != null) { totalInputTokens += round.input_tokens; hasTokenData = true; }
-        if (round.output_tokens != null) { totalOutputTokens += round.output_tokens; }
+    async function load() {
+      if (!id) return fail("This link has no debate id.");
+      const res = await fetch(`/council/${encodeURIComponent(id)}`);
+      if (!res.ok) return fail(res.status === 404 ? "No debate has that id." : `The council service answered ${res.status}.`);
+      const s = await res.json();
+      const running = s.status === "pending" || s.status === "in_progress";
+      const stamp = s.status + s.rounds.length;
+      if (stamp !== seen) {
+        render(s, running, seen === "" && !running);
+        seen = stamp;
       }
+      if (running) setTimeout(load, 5000);
+    }
 
-      let html = `
-        <div class="session-header">
-          <div class="question">${escapeHtml(session.question)}</div>
-          <div class="meta-row">
-            <span><span class="status status-${session.status}">${session.status.replace('_', ' ')}</span></span>
-            <span>Members: ${members}</span>
-            <span>Started: ${date}</span>
-            <span>Duration: ${duration}</span>
-            ${session.synthesizer ? `<span>Synthesizer: ${session.synthesizer}</span>` : ''}
-            ${hasTokenData ? `<span>Tokens: ${totalInputTokens.toLocaleString()} in / ${totalOutputTokens.toLocaleString()} out</span>` : ''}
-            ${hasCostData ? `<span>Est. cost: ~$${totalCost.toFixed(4)}</span>` : ''}
+    const strap = (m, right, seg, sub, meta, body) => `
+      <article class="strap${right ? " r" : ""}" data-m="${esc(m)}" data-seg="${seg}" style="--c:${color(m)}">
+        <header class="who"><div><b>${esc(name(m))}</b>${sub ? `<span>${esc(sub)}</span>` : ""}${meta ? `<em>${esc(meta)}</em>` : ""}</div></header>
+        <div class="panel">${body}</div>
+      </article>`;
+
+    function render(s, running, animate) {
+      const members = JSON.parse(s.members);
+      const chair = s.synthesizer;
+      // The chair sits out when three or more take part. Debates from before
+      // 2026-05-26 had the chair debate too, which its own answer row shows.
+      const chairSpoke = s.rounds.some((r) => r.member === chair && r.role !== "synthesize" && r.role !== "frame");
+      const debaters = members.length >= 3 && chair && !chairSpoke ? members.filter((m) => m !== chair) : members;
+      const inOrder = (role) => s.rounds
+        .filter((r) => r.role === role)
+        .sort((a, b) => debaters.indexOf(a.member) - debaters.indexOf(b.member));
+      const premortems = inOrder("premortem"), answers = inOrder("answer"), critiques = inOrder("critique");
+      const reflections = inOrder("reflect"), maps = inOrder("assumptions");
+      const frame = s.rounds.find((r) => r.role === "frame");
+      const mode = s.mode || "standard";
+      const M = Council.MODES[mode] || Council.MODES.standard;
+      const lensOf = (m) => {
+        const hit = frame && frame.response.match(new RegExp(`LENS\\W*${m}\\W*:\\s*(.+)`, "i"));
+        return hit ? hit[1].replace(/\*+/g, "").trim() : "";
+      };
+      const conf = (rows, m) => {
+        const r = rows.find((r) => r.member === m);
+        return r ? Council.confidenceOf(r) : null;
+      };
+      const syn = Council.splitSynthesis(s.synthesis);
+      const side = (m) => debaters.indexOf(m) % 2 === 1;
+      document.title = `${s.question.slice(0, 70)} · AI Council`;
+
+      // ----- topic -----
+      const q = s.question.trim();
+      const secs = s.total_duration_ms ? Math.round(s.total_duration_ms / 1000) : null;
+      const facts = [
+        `${M.name}`,
+        mode === "premortem" ? `${debaters.map(name).join(", ")} wrote failure stories` : `${debaters.map(name).join(", ")} debated`,
+        chair && !debaters.includes(chair) ? `${name(chair)} chaired` : chair ? `${name(chair)} also wrote the synthesis` : "",
+        secs ? `${Math.floor(secs / 60)} min ${secs % 60} s` : "",
+      ].filter(Boolean).join(" · ");
+      let html = `<div class="wrap">
+        <div class="topic">
+          <span class="topic-tag">${Council.when(s.created_at)}</span>
+          <div class="topic-body">
+            <h1 class="${q.length > 220 ? "long" : ""}${q.length > 600 ? " clamped" : ""}" id="question">${esc(q)}</h1>
+            ${q.length > 600 ? `<button class="linkish" id="whole-question">Show the whole question</button>` : ""}
           </div>
         </div>
-      `;
+        <p class="facts">${esc(facts)}</p>`;
 
-      if (session.error) {
-        html += `<div class="alert">Error: ${escapeHtml(session.error)}</div>`;
+      // ----- notices -----
+      if (running) {
+        let doing;
+        if (mode === "premortem") doing = premortems.length ? `${name(chair)} is ranking the risks` : "The members are writing how the plan fails";
+        else if (!answers.length) doing = "The members are writing their opening answers";
+        else if (!critiques.length && debaters.length > 1) doing = "The members are critiquing each other";
+        else if (mode === "deep" && !reflections.length) doing = "The members are reflecting on the critiques";
+        else if (mode === "deep" && !maps.length) doing = "The members are mapping each other's assumptions";
+        else doing = `${name(chair)} is writing the synthesis`;
+        html += `<div class="notice"><i class="pulse"></i><span class="caps gold">On air</span><p>${esc(doing)}. ${esc(M.name)} takes ${esc(M.time.toLowerCase())} and this page updates itself.</p></div>`;
+      }
+      if (s.status === "failed") {
+        html += `<div class="notice bad"><span class="caps">Did not finish</span><p>${esc((s.error || "The debate stopped without recording why").replace(/[.\s]+$/, ""))}.${s.rounds.length ? " What was said before it stopped is below." : ""}</p></div>`;
       }
 
-      // Group rounds
-      const roundGroups = {};
-      for (const round of session.rounds) {
-        if (!roundGroups[round.round_number]) {
-          roundGroups[round.round_number] = [];
-        }
-        roundGroups[round.round_number].push(round);
+      // ----- result and disagreements -----
+      let left = "";
+      if (syn.whole) {
+        const said = chair ? `, from ${name(chair)} in the chair` : "";
+        left += `<section class="result">
+          <h2 class="caps">${syn.recommendation ? "The result" : "The synthesis"}</h2>
+          <div class="md main">${md(syn.recommendation || syn.whole)}</div>
+          ${syn.score != null ? `${Council.confidenceBar(syn.score)}<p class="score">Confidence ${syn.score} of 10${esc(said)}</p>` : ""}
+          ${syn.confidenceNote ? `<div class="score-note"><div class="md">${md(syn.confidenceNote)}</div></div>` : ""}
+        </section>`;
+      }
+      // Disagreements, or for a premortem the risks most members raised, one fold each.
+      const foldList = (title, text) => {
+        const items = Council.splitItems(text);
+        return `<section class="folds"><h2 class="caps gold">${title}</h2>${
+          items
+            ? items.map((it) => it.body
+                ? `<details class="fold"><summary>${Council.inline(it.title)}</summary><div class="md">${md(it.body)}</div></details>`
+                : `<p class="fold-plain">${Council.inline(it.title)}</p>`).join("")
+            : `<div class="md">${md(text)}</div>`
+        }</section>`;
+      };
+      const clash = syn.clash ? foldList("Where they disagreed", syn.clash)
+        : syn.shared ? foldList("What could sink it", syn.shared) : "";
+
+      // ----- stage -----
+      const pods = debaters.map((m, i) => {
+        const a = conf(answers, m), b = conf(reflections, m) ?? conf(critiques, m);
+        let line = a == null && b == null ? "" : a == null || b == null ? `${a ?? b} of 10` : a === b ? `${a}, held` : `${a}, then ${b}`;
+        if (m === chair) line = line ? `${line} · chair` : "Chair";
+        return `<div class="pod" data-m="${esc(m)}" style="--c:${color(m)};--h:${b ?? a ?? 5};--i:${i}"><b>${esc(name(m))}</b><span>${line}</span><u></u></div>`;
+      });
+      if (chair && !debaters.includes(chair)) {
+        pods.push(`<div class="pod chair" style="--c:${color(chair)};--h:6;--i:${debaters.length}"><b>${esc(name(chair))}</b><span>In the chair</span><u></u></div>`);
+      }
+      const before = debaters.map((m) => conf(answers, m)).filter((v) => v != null);
+      const after = debaters.map((m) => conf(critiques, m)).filter((v) => v != null);
+      let health = "";
+      if (before.length >= 2 && after.length >= 2) {
+        const stats = (v) => {
+          const mean = v.reduce((x, y) => x + y, 0) / v.length;
+          return { mean, spread: Math.sqrt(v.reduce((x, y) => x + (y - mean) ** 2, 0) / v.length) };
+        };
+        const b = stats(before), a = stats(after);
+        const moved = a.mean - b.mean, drew = a.spread - b.spread;
+        const fmt = (n) => n.toFixed(1);
+        const change = Math.abs(moved) < 0.05 ? `stayed at ${fmt(b.mean)}` : `went from ${fmt(b.mean)} to ${fmt(a.mean)}`;
+        // Same thresholds as the diagnostic the service posts to Discord.
+        const read = moved < -0.1 && drew >= -0.2 ? "<strong>Doubt surfaced.</strong> The critiques made the members less sure without herding them together. "
+          : moved > 0.1 && drew < -0.3 ? "<strong>Possible groupthink.</strong> Confidence rose and the members drew closer together, so treat the result with more suspicion. "
+          : "";
+        health = `<p class="health">${read}Average stated confidence ${change} after the critiques.</p>`;
+      }
+      // Forecast: everyone's number before and after the critiques.
+      let estimates = "";
+      if (mode === "forecast" && answers.length) {
+        const unit = frame ? ((frame.response.match(/QUANTITY\W*:\s*(.+)/i) || [])[1] || "").replace(/\*+/g, "") : "";
+        const rows = debaters.map((m) => {
+          const a = answers.find((r) => r.member === m), c = critiques.find((r) => r.member === m);
+          return { m, before: a ? Council.estimateOf(a.response, false) : null, after: c ? Council.estimateOf(c.response, true) : null };
+        });
+        const fmt = (n) => (n == null ? "—" : n.toLocaleString(undefined, { maximumFractionDigits: 2 }));
+        const before = rows.map((r) => r.before).filter((v) => v != null);
+        const after = rows.map((r) => r.after ?? r.before).filter((v) => v != null);
+        estimates = `<section class="estimates"><h2 class="caps gold">The estimates</h2>${unit ? `<p class="health">${esc(unit)}</p>` : ""}
+          <table><thead><tr><th></th><th>Opening</th><th>After critiques</th></tr></thead><tbody>
+          ${rows.map((r) => `<tr><td style="--c:${color(r.m)}"><i class="who-dot"></i>${esc(name(r.m))}</td><td>${fmt(r.before)}</td><td>${fmt(r.after)}</td></tr>`).join("")}
+          ${before.length ? `<tr class="mid"><td>Median</td><td>${fmt(Council.median(before))}</td><td>${fmt(after.length ? Council.median(after) : null)}</td></tr>` : ""}
+          </tbody></table></section>`;
+      }
+      let right = `<div class="stage">${pods.join("")}</div>${health}${estimates}${clash}`;
+      const also = [
+        ["What would prove this wrong", syn.wrong],
+        ["Best unique ideas", syn.unique],
+        ["Failure modes only one member raised", syn.lone],
+        ["Early warning signs", syn.signals],
+        ["Assumptions behind each position", syn.assumptions],
+        ["What they agreed on", syn.agree],
+        ["Weakly evidenced claims", syn.weak],
+      ].filter(([, text]) => text);
+      if (also.length) {
+        right += `<section class="folds"><h2 class="caps gold">Also from the chair</h2>${also
+          .map(([title, text]) => `<details class="fold"><summary>${title}</summary><div class="md">${md(text)}</div></details>`).join("")}</section>`;
+      }
+      html += left
+        ? `<div class="top"><div>${left}</div><div>${right}</div></div>`
+        : `<div class="top solo"><div>${right}</div></div>`;
+      html += `</div>`;
+
+      // ----- the exchange -----
+      const stories = mode === "premortem" ? premortems : [];
+      if (answers.length || stories.length) {
+        html += `<div class="rail"><div class="wrap">${debaters
+          .map((m) => `<span class="chip" data-m="${esc(m)}" style="--c:${color(m)}">${esc(name(m))}</span>`).join("")}<span class="rail-seg" id="rail-seg">${stories.length ? "Failure stories" : "Opening answers"}</span></div></div>`;
+      }
+      html += `<div class="wrap">`;
+      if (stories.length) {
+        html += `<section class="seg"><h2 class="caps">Failure stories</h2><p class="seg-note">Each member assumed the plan had failed a year from now and wrote how it happened.</p>${stories
+          .map((r) => strap(r.member, side(r.member), "Failure stories", "How it failed", "", `<div class="md main">${md(r.response)}</div>`)).join("")}</section>`;
+      }
+      if (answers.length) {
+        html += `<section class="seg"><h2 class="caps">Opening answers</h2><p class="seg-note">Each member answered alone, before seeing anyone else.</p>${answers.map((r) => {
+          const part = Council.splitAnswer(r.response);
+          const c = Council.confidenceOf(r);
+          const lens = lensOf(r.member);
+          return strap(r.member, side(r.member), "Opening answers", lens ? lens.split(/\s+[—–-]\s+/)[0] : "Opening", c != null ? `Confidence ${c}` : "",
+            `${lens ? `<p class="lens">Reasoning method: ${esc(lens)}</p>` : ""}<div class="md main">${md(part.answer)}</div>${part.evidence ? `<details><summary>What would change this answer</summary><div class="md">${md(part.evidence)}</div></details>` : ""}`);
+        }).join("")}</section>`;
+      }
+      if (critiques.length) {
+        const peers = Council.peerMap(s.rounds);
+        const named = Object.keys(peers).length > 0;
+        html += `<section class="seg"><h2 class="caps">Critiques</h2><p class="seg-note">${named
+          ? "Each critic saw the others only as Response A and B. The names are filled in here."
+          : "Each member then read the others and replied."}</p>${critiques.map((r) => {
+          const c = Council.splitCritique(r.response);
+          const map = peers[r.member] || {};
+          const a = conf(answers, r.member), b = Council.confidenceOf(r);
+          const meta = b == null ? "" : a == null ? `Confidence ${b}` : a === b ? `Confidence ${b}, held` : `Confidence ${a} to ${b}`;
+          return c.parts.map((p, n) => {
+            const last = n === c.parts.length - 1;
+            const sub = p.letter ? (map[p.letter] ? `to ${name(map[p.letter])}` : `on Response ${p.letter}`) : c.parts.length > 1 ? "First" : "Critique";
+            const tail = last && c.tail ? `<div class="md after"><h5>Where that leaves ${esc(name(r.member))}</h5>${md(c.tail)}</div>` : "";
+            return strap(r.member, side(r.member), "Critiques", sub, last ? meta : "", `<div class="md main">${md(p.text)}</div>${tail}`);
+          }).join("");
+        }).join("")}</section>`;
+      }
+      if (reflections.length) {
+        html += `<section class="seg"><h2 class="caps">Reflections</h2><p class="seg-note">Each member reread the critiques of its own answer and decided what, if anything, to change. A change had to name the flaw that forced it.</p>${reflections.map((r) => {
+          const c = Council.confidenceOf(r);
+          return strap(r.member, side(r.member), "Reflections", "Reflection", c != null ? `Confidence ${c}` : "", `<div class="md main">${md(r.response)}</div>`);
+        }).join("")}</section>`;
+      }
+      if (maps.length) {
+        const peers = Council.peerMap(s.rounds);
+        html += `<section class="seg"><h2 class="caps">Assumption maps</h2><p class="seg-note">Each member set out what would have to be true for the others to be right, and the signal that would prove itself wrong.</p>${maps.map((r) => {
+          const key = Object.entries(peers[r.member] || {}).map(([l, p]) => `${l} is ${name(p)}`).join(", ");
+          return strap(r.member, side(r.member), "Assumption maps", "Assumption map", "", `${key ? `<p class="lens">In this map ${esc(key)}.</p>` : ""}<div class="md main">${md(r.response)}</div>`);
+        }).join("")}</section>`;
+      }
+      if (premortems.length && mode !== "premortem") {
+        html += `<details class="private"><summary>Private premortems: how each member thought it might be wrong, written before answering</summary>${premortems
+          .map((r) => strap(r.member, side(r.member), "Premortems", "Premortem", "", `<div class="md main">${md(r.response)}</div>`)).join("")}</details>`;
       }
 
-      const roundLabels = { 1: 'Round 1 — Independent Answers', 2: 'Round 2 — Critique', 3: 'Round 3 — Synthesis' };
-
-      for (const [num, rounds] of Object.entries(roundGroups)) {
-        const isSynthesis = num === '3';
-
-        html += `
-          <div class="round-group">
-            <div class="round-title">${roundLabels[num] || `Round ${num}`}</div>
-        `;
-
-        for (const round of rounds) {
-          const cardClass = isSynthesis ? 'synthesis-card' : 'round-card';
-          const memberClass = `member-${round.member}`;
-          const label = round.member.charAt(0).toUpperCase() + round.member.slice(1);
-          const secs = (round.duration_ms / 1000).toFixed(1);
-
-          const tokenInfo = formatTokens(round.input_tokens) && formatTokens(round.output_tokens)
-            ? ` &middot; ${formatTokens(round.input_tokens)} in / ${formatTokens(round.output_tokens)} out`
-            : '';
-          const roundCost = estimateCost(round.model_id, round.input_tokens, round.output_tokens);
-          const costInfo = roundCost !== null ? ` &middot; ~$${roundCost.toFixed(4)}` : '';
-
-          html += `
-            <div class="${cardClass}">
-              <div class="member-label ${memberClass}">${label}</div>
-              <div class="response">${escapeHtml(round.response)}</div>
-              <div class="duration">${round.model_id} &middot; ${secs}s${tokenInfo}${costInfo}</div>
-            </div>
-          `;
-        }
-
-        html += '</div>';
+      // ----- run details -----
+      if (s.rounds.length) {
+        const label = { frame: "Setup", premortem: "Premortem", answer: "Answer", critique: "Critique", reflect: "Reflection", assumptions: "Assumption map", synthesize: "Synthesis" };
+        const order = Object.keys(label);
+        const rows = [...s.rounds].sort((a, b) => order.indexOf(a.role) - order.indexOf(b.role));
+        const num = (n) => (n == null ? "" : n.toLocaleString());
+        html += `<details class="run"><summary>Run details</summary><div class="table-wrap"><table>
+          <thead><tr><th>Round</th><th>Member</th><th>Model</th><th>Seconds</th><th>Tokens in</th><th>Tokens out</th></tr></thead>
+          <tbody>${rows.map((r) => `<tr><td>${label[r.role] ?? r.role}</td><td>${esc(name(r.member))}</td><td>${esc(r.model_id)}</td><td>${Math.round(r.duration_ms / 1000)}</td><td>${num(r.input_tokens)}</td><td>${num(r.output_tokens)}</td></tr>`).join("")}</tbody>
+        </table></div></details>`;
       }
+      html += `</div>`;
 
-      if (session.rounds.length === 0 && (session.status === 'pending' || session.status === 'in_progress')) {
-        html += '<div class="loading">Debate in progress...</div>';
-      }
-
-      container.innerHTML = html;
+      content.classList.toggle("enter", animate);
+      content.innerHTML = html;
+      wire(animate);
     }
 
-    function escapeHtml(str) {
-      const div = document.createElement('div');
-      div.textContent = str;
-      return div.innerHTML;
+    function wire(animate) {
+      observers.forEach((o) => o.disconnect());
+      observers = [];
+
+      const whole = document.getElementById("whole-question");
+      if (whole) whole.onclick = () => { document.getElementById("question").classList.remove("clamped"); whole.remove(); };
+
+      // Long turns fold, so the exchange stays a conversation you can scan.
+      for (const body of content.querySelectorAll(".panel > .md.main, .result > .md.main")) {
+        if (body.scrollHeight < 440) continue;
+        body.classList.add("clamp");
+        const more = document.createElement("button");
+        more.className = "linkish";
+        more.textContent = "Read all of it";
+        more.onclick = () => { body.classList.remove("clamp"); more.remove(); };
+        body.after(more);
+      }
+
+      const straps = [...content.querySelectorAll(".strap")];
+      if (!straps.length) return;
+
+      // Whoever is speaking at mid-screen lights their chip and their podium.
+      const seg = document.getElementById("rail-seg");
+      const speaking = new IntersectionObserver((entries) => {
+        const hit = entries.find((e) => e.isIntersecting);
+        if (!hit) return;
+        for (const el of content.querySelectorAll(".chip, .pod")) el.classList.toggle("lit", el.dataset.m === hit.target.dataset.m);
+        if (seg) seg.textContent = hit.target.dataset.seg;
+      }, { rootMargin: "-45% 0px -45% 0px" });
+      straps.forEach((el) => speaking.observe(el));
+      observers.push(speaking);
+
+      // Name straps below the fold wipe in as they arrive.
+      if (animate && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        const arrive = new IntersectionObserver((entries) => {
+          for (const e of entries) if (e.isIntersecting) { e.target.classList.remove("pre"); arrive.unobserve(e.target); }
+        }, { threshold: 0.05 });
+        for (const el of straps) {
+          if (el.getBoundingClientRect().top < innerHeight) continue;
+          el.classList.add("pre");
+          arrive.observe(el);
+        }
+        observers.push(arrive);
+      }
     }
 
-    loadSession();
+    load().catch(() => fail("The council service did not answer. Check that this device is on the tailnet, then reload."));
   </script>
 </body>
 </html>

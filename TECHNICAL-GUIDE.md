@@ -46,6 +46,30 @@ Rounds run in sequence; the calls inside a round run in parallel (`Promise.all`)
 
 **Debates live in the process.** A restart loses any debate in flight. On startup the service marks every `pending` / `in_progress` session as failed ("The service restarted while this debate was running"). While Railway is still live, that startup sweep would also fail a debate Railway is running at that moment.
 
+## Modes
+
+`POST /council` takes `mode` (default `standard`); it is stored in `council_sessions.mode` (added 2026-12-02, default `'standard'`, so every older debate reads as standard). The modes come from magnus919/hermes-council, which Casey had used in May; that skill played every expert as a persona on one model, while here the four real models are the panel. All rounds below are in `runDebate` (`src/lib/debate.ts`).
+
+| Mode | Rounds, in order | Measured |
+|---|---|---|
+| `quick` | answer (under 200 words) → critique (under 200 words) → synthesis | 191 s (one run, 2026-12-02) |
+| `standard` | private premortem → answer → critique → synthesis | about 5 min |
+| `deep` | frame (chair gives each debater a reasoning method) → private premortem → answer → critique → reflection → assumption map → synthesis | 605 s |
+| `forecast` | frame (chair names one quantity and unit) → private premortem → answer + ESTIMATE/RANGE → critique + UPDATED ESTIMATE → synthesis, with the medians worked out in code | 423 s |
+| `premortem` | failure story from each debater → synthesis that ranks the risks | 249 s |
+
+`round_number` is a fixed code per role, not the running order: 0 premortem, 1 answer, 2 critique, 3 synthesize, 4 reflect, 5 assumptions, 6 frame. The pages order rounds by role.
+
+Choices that came from the 2026-12-02 research (vault `Archive/council-improvements/2026-12-02-round-instructions`):
+
+- **Methods, not personas or a devil's advocate.** Deep mode's frame gives each debater a way of reasoning (base rates, first principles, failure analysis...) and says plainly that it is not a side to argue. Two 2026 studies found an assigned devil's advocate hurt.
+- **The reflection round's rules** (deep): reason through each criticism before deciding, change only where a specific flaw can be named, and only for criticism resting on something checkable. Being outnumbered is not a reason. From arXiv 2608.11247 (conformity) and 2606.02866 (critics' invented feedback).
+- **Best unique ideas** (deep synthesis): one per member, kept even when ignored, because blended councils keep only about a quarter of single-member ideas (Strange Loop Canon, 2026-06-15).
+- **What would prove this wrong** (deep synthesis).
+- Standard and quick use the original prompts unchanged.
+
+Forecast numbers are parsed from `ESTIMATE:` and `UPDATED ESTIMATE:` lines by `parseEstimate` (server) and `Council.estimateOf` (page); a member that writes no number is shown as a dash and left out of the median.
+
 ## Members and models
 
 `src/lib/llm-client.ts` is the source of truth.
@@ -101,7 +125,7 @@ On Forge there is a second layer: the service runs as its own user `aicouncil`, 
 
 ### Billing
 
-The point of the move is that member calls draw on flat-rate plans. Claude Code and Grok print a `total_cost_usd` figure per run; Claude labels it `costBasis: list`, a list-price estimate. That no per-token charge lands has **not** been confirmed on the provider consoles. The web UI's cost estimate no longer shows for new rounds because the new `model_id` values have no rate entry.
+The point of the move is that member calls draw on flat-rate plans. Claude Code and Grok print a `total_cost_usd` figure per run; Claude labels it `costBasis: list`, a list-price estimate. That no per-token charge lands has **not** been confirmed on the provider consoles. The web UI no longer shows a cost estimate (removed in the 2026-12-02 redesign).
 
 Antigravity's terms allow headless use of the unmodified agent as a tool; they forbid moving its sign-in tokens to other software. Do not copy `~/.gemini` between machines. Antigravity interactions may be used to improve Google's products, so debate questions sent to the Gemini member are subject to that.
 
@@ -201,6 +225,15 @@ Each call stores the CLI's reported `input_tokens` / `output_tokens`. These are 
 
 Query keys are in Bitwarden Secrets Manager: `LANGFUSE_PUBLIC_KEY_AICOUNCIL` and `LANGFUSE_SECRET_KEY_AICOUNCIL`.
 
+## Web app
+
+Static files in `web/`, no build step. `council.js` holds everything both pages share: member names and colours, an escaping markdown renderer, and the readers that pull structure out of model text (the chair's five sections, the disagreements, "Response A/B" critique parts, the peer mapping from the chair's prompt, confidence). `DESIGN.md` describes the look; `PRODUCT.md` the scope.
+
+- The readers work on free text the models wrote, so each has a fallback: an unstructured synthesis is shown whole, a critique with no "Response A" markers is shown as one turn. Check a change against old, failed and two-member debates, not only the newest.
+- Both pages load `style.css?v=N` and `council.js?v=N`. Raise N in both HTML files whenever either file changes: on 2026-12-02 Casey's browser kept the pre-redesign `style.css` against the new HTML and showed the page unstyled.
+- `/council.js` is a static file; `/council` and `/council/:id` are the API. Express serves static files first.
+- The history list reads the chair's confidence out of each synthesis in the browser; `GET /council` returns full synthesis text for that.
+
 ## Discord
 
 Each member posts as its own bot through raw `fetch` against `https://discord.com/api/v10`. Round 1 opens a thread in `#ai-council`; later rounds reply in it. Messages over 1950 characters are split at newlines. Thread names are cut to 100 characters. A failed Discord post is logged and the debate continues.
@@ -213,7 +246,9 @@ Each member posts as its own bot through raw `fetch` against `https://discord.co
 | Web UI | `https://forge.tail3b3988.ts.net:8449` from a device on the tailnet |
 | curl / API | `POST /council` with `{"question":"...", "members":["gemini","claude"]}` (`members` optional) |
 
-`POST /council` rejects a `members` list that is empty or names anything other than `gemini`, `claude`, `grok`, `gpt`.
+`POST /council` rejects a `members` list that is empty or names anything other than `gemini`, `claude`, `grok`, `gpt`, and a `mode` outside the five above.
+
+Hermes has a `council` skill (default profile, `skills/productivity/council`) that starts a debate with a mode from any Hermes chat; Claude Code's `/council` command takes the same leading mode word.
 
 ## Cutover checklist
 
@@ -226,6 +261,8 @@ Each member posts as its own bot through raw `fetch` against `https://discord.co
 7. Merge `forge-subscription` to `master` only after the Railway service is gone: Railway still auto-deploys `master`, and this code cannot run there.
 
 ## Gotchas
+
+- **An async route that throws used to kill the service.** Express 4 does not catch a rejected async handler, so one failed database read on `GET /council/:id` crashed Node and every debate in flight (seen 2026-12-02 on the PC). The GET routes now go through `read()` in `src/server.ts`, which answers 500. Wrap any new async route the same way.
 
 - **Sign-ins expire.** Codex, Grok and Antigravity hold ordinary interactive sign-ins under `/home/aicouncil`; when one lapses that member's call fails and the debate with it. Re-run that CLI's login as the `aicouncil` user (`codex login --device-auth`, `grok login --device-auth`, `agy` then Google OAuth) inside tmux and have Casey approve the link.
 - **Langfuse is rejecting traces from Forge** (HTTP 410 on every call, 2026-12-02) although the vault keys pass the project-list check. Debates are unaffected; no traces are being recorded. Not investigated.

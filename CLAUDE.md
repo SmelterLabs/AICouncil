@@ -10,6 +10,8 @@ A structured debate engine where multiple LLMs independently answer a question, 
 
 **Core loop:** Question → Premortem → Round 1 (independent answers) → Round 2 (mutual critique) → Round 3 (synthesis) → Final answer posted to Discord + stored in Supabase.
 
+**Five modes (since 2026-12-02):** `quick`, `standard` (the loop above, the default), `deep`, `forecast`, `premortem`. What each adds is in TECHNICAL-GUIDE → Modes.
+
 ## Relationship to Other Projects
 
 AI Council is a **standalone project** — it was a sibling to the ChemAI Discord Bot (**retired 2026-08-22** — the ChemAI Discord bot, its Discord application, Railway service, Trigger.dev project, and GitHub repo were all deleted; the `Discord Bot/` folder now holds only the unrelated ChemAI Web Clipper record), never embedded within it.
@@ -125,10 +127,12 @@ src/
     ├── discord.ts                         # Discord REST API helpers (post as bot)
     ├── langfuse.ts                        # traceLLM wrapper (no-op if LANGFUSE_SECRET_KEY unset)
     └── types.ts                           # Shared TypeScript types
-web/                                       # Static frontend
+web/                                       # Static frontend, no build step (look: DESIGN.md, scope: PRODUCT.md)
 ├── index.html                             # Start debate + browse history
-├── session.html                           # View single debate transcript
-└── style.css
+├── session.html                           # One debate: result first, then the exchange
+├── council.js                             # Shared: member identity, markdown, readers for model text
+├── style.css
+└── fonts/                                 # Self-hosted Sofia Sans + Sofia Sans Condensed
 deploy/
 ├── aicouncil.service                      # systemd unit installed on Forge
 ├── deploy.sh                              # copy working tree to Forge, build, restart
@@ -205,6 +209,7 @@ Cloud Postgres via Supabase free tier. The service on Forge is its only writer.
 | `synthesizer` | text | Which LLM produced the synthesis (rotated) |
 | `synthesis` | text | Final synthesized answer (Round 3) |
 | `total_duration_ms` | integer | Wall-clock time for entire debate |
+| `mode` | text NOT NULL | `quick`, `standard` (default), `deep`, `forecast`, `premortem` (added 2026-12-02) |
 | `triggered_by` | text NOT NULL | Source: `api`, `web` (`discord` appears only on rows from before the Discord trigger was retired 2026-08-22) |
 | `discord_thread_id` | text | Discord thread ID if results were posted |
 | `error` | text | Error message if status = `failed` |
@@ -215,9 +220,9 @@ Cloud Postgres via Supabase free tier. The service on Forge is its only writer.
 |---|---|---|
 | `id` | uuid (PK) | Round entry ID |
 | `session_id` | uuid NOT NULL (FK) | Parent session |
-| `round_number` | integer NOT NULL | 0 = premortem, 1 = independent answer, 2 = critique, 3 = synthesis |
+| `round_number` | integer NOT NULL | Fixed code per role: 0 premortem, 1 answer, 2 critique, 3 synthesis, 4 reflection, 5 assumption map, 6 frame |
 | `member` | text NOT NULL | `gemini`, `claude`, etc. |
-| `role` | text NOT NULL | `premortem`, `answer`, `critique`, `synthesize` |
+| `role` | text NOT NULL | `premortem`, `answer`, `critique`, `synthesize`, `reflect`, `assumptions`, `frame` |
 | `prompt` | text NOT NULL | Full prompt sent to LLM (for reproducibility) |
 | `response` | text NOT NULL | The LLM's response |
 | `model_id` | text NOT NULL | Exact model ID used |
@@ -233,7 +238,7 @@ Cloud Postgres via Supabase free tier. The service on Forge is its only writer.
 
 ```
 POST /council
-  Body: { question: string, members?: string[] }
+  Body: { question: string, members?: string[], mode?: "quick" | "standard" | "deep" | "forecast" | "premortem" }
   Returns: { sessionId: string, status: "pending" }
   Triggers the orchestrate task. Returns immediately.
 

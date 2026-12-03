@@ -6,8 +6,8 @@ import {
   postToThread,
 } from "./discord";
 import { traceLLM } from "./langfuse";
-import { generate } from "./llm-client";
-import { CouncilMember } from "./types";
+import { generate, LLMResponse } from "./llm-client";
+import { CouncilMember, CouncilMode, RoundRole } from "./types";
 
 const DEBATE_SYSTEM = `You are participating in a multi-model debate. Several AI models with different training will independently answer this question, then critique each other's answers, then a chairman (a different model that did not participate in the debate) will synthesize.
 
@@ -227,347 +227,271 @@ async function pickChairman(
   return candidates[Math.floor(Math.random() * candidates.length)];
 }
 
+// Shared formats. Each mode adds to these; see TECHNICAL-GUIDE -> Modes.
+const BRIEF = "Keep the answer under 200 words: the recommendation first, then the two or three reasons that matter most.";
+
+const FRAME_SYSTEM = `You are the chairman of a multi-model debate. You will not debate; you will synthesize at the end. In this call you only set up the debate, in the exact format asked. Do not answer the question.`;
+
+const STRUCTURES: Record<CouncilMode, (quantity: string) => string> = {
+  standard: () => `1. **What the council agrees on** — points multiple members converged on independently in Round 1, before peer review. These are high-confidence signals.
+2. **Where the council clashes** — genuine disagreements that survived Round 2. Present both sides with their reasoning. Do not pick a winner here.
+3. **Weakly evidenced claims** — assertions any member made that were not grounded (no citation, no reasoning, no verification mechanism). Flag confident hallucinations.
+4. **Recommendation** — your best read of the answer, OR a flag that the debate did not resolve. If the latter, explain why and what would be needed to resolve.
+5. **Confidence** — your stated confidence in the recommendation, on a 0-10 scale.`,
+  quick: () => STRUCTURES.standard(""),
+  deep: () => `1. **What the council agrees on** — points several members reached independently in their opening answers.
+2. **Where the council clashes** — disagreements still standing after the reflections. Present both sides with their reasoning. Do not pick a winner here.
+3. **Best unique ideas** — for each member, the strongest idea that only that member raised. Keep these even when the others ignored them: they are what a blended answer usually loses.
+4. **Weakly evidenced claims** — assertions that were not grounded. Flag confident hallucinations.
+5. **Assumptions behind each position** — from the assumption maps: what would have to be true for each main position to be right, and which of those assumptions is weakest.
+6. **Recommendation** — your best read of the answer, OR a flag that the debate did not resolve, with what would be needed to resolve it.
+7. **What would prove this wrong** — the specific facts or signals that, if they turn up, mean the recommendation should be dropped.
+8. **Confidence** — your stated confidence in the recommendation, on a 0-10 scale.`,
+  forecast: (quantity) => `1. **What the council agrees on** — points several members reached independently.
+2. **Where the council clashes** — disagreements that survived the critiques, with each side's reasoning.
+3. **Weakly evidenced claims** — assertions that were not grounded, especially numbers without a source.
+4. **Recommendation** — your forecast of ${quantity}: one number and an 80% range, then the reasoning. Treat the members' estimates as evidence, not as a vote, and say where you depart from their median and why.
+5. **Confidence** — your stated confidence in the forecast, on a 0-10 scale.`,
+  premortem: () => `1. **Failure modes most members raised** — ranked by how many members raised each.
+2. **Failure modes only one member raised** — keep every one; a lone warning is often the one that matters.
+3. **Early warning signs** — what to watch, and roughly when it would show up.
+4. **Recommendation** — the changes to the plan that best guard against the top risks, OR a flag that the plan itself should be reconsidered.
+5. **Confidence** — your confidence, 0-10, that the plan succeeds once those changes are made.`,
+};
+
+// "ESTIMATE: 35" / "UPDATED ESTIMATE: $1,200". Null when the member gave none.
+function parseEstimate(text: string, updated: boolean): number | null {
+  const re = updated
+    ? /UPDATED\s+ESTIMATE\W{0,4}\s*[$€£]?\s*(-?[\d,]*\.?\d+)/i
+    : /(?:^|\n)[\s*#>_-]*ESTIMATE\W{0,4}\s*[$€£]?\s*(-?[\d,]*\.?\d+)/i;
+  const m = text.match(re);
+  return m ? Number(m[1].replace(/,/g, "")) : null;
+}
+
+const median = (v: number[]) => {
+  const s = [...v].sort((a, b) => a - b);
+  return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2;
+};
+
 export async function runDebate(
   sessionId: string,
   question: string,
-  members: CouncilMember[]
+  members: CouncilMember[],
+  mode: CouncilMode
 ): Promise<void> {
-  {
-    const startTime = Date.now();
-    const channelId = process.env.COUNCIL_CHANNEL_ID;
+  const startTime = Date.now();
+  const channelId = process.env.COUNCIL_CHANNEL_ID;
+  let threadId: string | undefined;
 
-    try {
-      // Update status to in_progress
-      await updateSession(sessionId, { status: "in_progress" });
+  // Store one model call, and mirror it to Discord when it has a heading.
+  const record = async (
+    round: number,
+    member: CouncilMember,
+    role: RoundRole,
+    prompt: string,
+    out: LLMResponse,
+    heading: string | null,
+    confidence: number | null
+  ) => {
+    await insertRound(sessionId, round, member, role, prompt, out.response, out.modelId, out.durationMs, out.inputTokens, out.outputTokens, confidence);
+    if (!channelId || !heading) return;
+    const opened = !threadId;
+    threadId = await postDiscord(channelId, threadId, member, heading, out.response, question);
+    if (opened && threadId) await updateSession(sessionId, { discordThreadId: threadId });
+  };
 
-      // ── Pick chairman (rotation-with-recusal) ──
-      // For ≥3 members: chairman is recused from the debate; the other members debate.
-      // For 2 members: both debate; one synthesizes (no recusal possible — too few voices).
-      // For 1 member: degenerate — that member answers and synthesizes themself.
-      const chairman = await pickChairman(members);
-      const debaters: CouncilMember[] =
-        members.length >= 3 ? members.filter((m) => m !== chairman) : members;
+  try {
+    await updateSession(sessionId, { status: "in_progress" });
 
-      // Persist chairman early so the rotation counter increments cleanly even
-      // if synthesis later fails. (The rotation only counts completed sessions,
-      // so this is bookkeeping for observability, not for rotation correctness.)
-      await updateSession(sessionId, { synthesizer: chairman });
+    // ── Chairman: rotation with recusal ──
+    // ≥3 members: the chairman sits out and the others debate. 2: both debate,
+    // one also synthesizes. 1: that member answers and synthesizes.
+    const chairman = await pickChairman(members);
+    const debaters: CouncilMember[] =
+      members.length >= 3 ? members.filter((m) => m !== chairman) : members;
+    await updateSession(sessionId, { synthesizer: chairman });
 
-      // ── Round 0: Premortem (private to each debater) ──
-      // Each debater independently imagines their eventual answer is wrong and
-      // catalogs ways it could be. Output is NOT shared with peers — it folds
-      // back into that debater's own Round 1 prompt as private context.
-      // Klein's research: doubles risks identified, +30% failure-identification.
-      // Big-Muddy (arxiv 2508.01545): 99.2% positional-commitment escalation in
-      // symmetric peer setups WITHOUT premortem.
-      const premortemPrompt = `Question: ${question}\n\nThis is the PREMORTEM phase. Your only job in this call is to list 3 specific, distinct ways your eventual answer to this question could be wrong. You will write the actual answer in a SEPARATE call after this one — not now.\n\nImagine you have already answered the question, and a year from now you discover the answer was meaningfully wrong. What are 3 specific, distinct ways it could have been wrong?\n\nOutput EXACTLY three lines, in this exact format, with NO preamble, NO answer, NO analysis, NO web search:\n\nPREMORTEM 1: <one sentence, concrete: "I might have assumed X when actually Y", not "I might be wrong">\nPREMORTEM 2: <one sentence, concrete and distinct from #1>\nPREMORTEM 3: <one sentence, concrete and distinct from #1 and #2>\n\nDo NOT write your answer to the original question here. Do NOT search the web. Do NOT add summary, conclusion, or any content beyond the three PREMORTEM lines. The actual answer is a separate call after this one.`;
+    // ── Frame (deep, forecast): the chairman sets the debate up ──
+    // deep: one analytical method per debater, the research-backed version of
+    // hermes-council's composed personas. forecast: the one quantity everyone
+    // estimates, so the numbers can be compared.
+    const lenses: Record<string, string> = {};
+    let quantity = "the main quantity the question asks about";
+    if (mode === "deep" || mode === "forecast") {
+      const framePrompt =
+        mode === "deep"
+          ? `Question: ${question}\n\nGive each debater a different analytical method suited to this question, for example base rates and the outside view, first principles, failure analysis, cost and benefit, the view of the people affected, or historical analogy. A method is a way of reasoning, not a character and not an assigned side: every debater must still give their own honest best answer. Do not make anyone a devil's advocate.\n\nThe debaters are: ${debaters.join(", ")}.\n\nOutput exactly one line per debater and nothing else:\n${debaters.map((m) => `LENS ${m}: <method name> — <one sentence on how to apply it to this question>`).join("\n")}`
+          : `Question: ${question}\n\nName the single quantity the debaters should each estimate, so their numbers can be compared: a probability in percent for a yes/no question, otherwise a number with its unit. Make it specific (what, by when, measured how).\n\nOutput exactly one line and nothing else:\nQUANTITY: <the quantity, including its unit>`;
+      const frame = await ask(chairman, framePrompt, FRAME_SYSTEM);
+      await record(6, chairman, "frame", framePrompt, frame, null, null);
+      for (const m of debaters) {
+        const line = frame.response.match(new RegExp(`LENS\\W*${m}\\W*:\\s*(.+)`, "i"));
+        if (line) lenses[m] = line[1].replace(/\*+/g, "").trim();
+      }
+      const q = frame.response.match(/QUANTITY\W*:\s*(.+)/i);
+      if (q) quantity = q[1].replace(/\*+/g, "").trim();
+    }
 
-      const premortemSystem = `You are in the PREMORTEM phase of a multi-model debate. Your ONLY output is 3 PREMORTEM lines in the exact format specified — nothing else.
+    const transcript: string[] = [];
+    let r1Confidences: number[] = [];
+    let r2Confidences: number[] = [];
 
-Critical: do NOT draft the answer in this call. Do NOT search the web. Do NOT write any content beyond the three PREMORTEM lines. You will produce your actual answer in a separate call after this one. Over-producing here breaks the protocol — the premortem must precede position-taking, not co-occur with it.`;
-
-      const premortemBatch = await Promise.allSettled(
-        debaters.map((member) => ask(member, premortemPrompt, premortemSystem))
-      );
-
-      const premortemResponses: Record<string, string> = {};
+    if (mode === "premortem") {
+      // ── Premortem mode: a failure catalog and nothing else ──
+      const failurePrompt = `Decision or plan: ${question}\n\nAssume this was carried out and, a year from now, it has failed badly. Search the web for anything that makes a failure more or less likely. Then write the history of how it failed.\n\nFormat:\n\nFAILURE STORY:\n<one paragraph: the chain of events and the assumption that turned out wrong>\n\nFAILURE MODES:\n<3 to 5 bullets, each a specific way it fails, not "it might not work">\n\nEARLY WARNING SIGNS:\n<2 or 3 bullets: what would show up first, and roughly when>`;
+      const outs = await Promise.all(debaters.map((m) => ask(m, failurePrompt, DEBATE_SYSTEM)));
       for (let i = 0; i < debaters.length; i++) {
-        const member = debaters[i];
-        const settled = premortemBatch[i];
-        if (settled.status === "rejected") {
-          console.error(`Premortem failed for ${member}:`, settled.reason);
-          // Premortem failure is non-fatal — proceed without it for that member.
-          premortemResponses[member] = "";
-          continue;
+        await record(0, debaters[i], "premortem", failurePrompt, outs[i], `Premortem — ${label(debaters[i])}`, null);
+        transcript.push(`--- ${label(debaters[i])} (failure story) ---\n${outs[i].response}`);
+      }
+    } else {
+      // ── Premortem (private to each debater; not in quick mode) ──
+      // Each debater lists ways its own eventual answer could be wrong; the lines
+      // fold back into its own Round 1 prompt only. Big-Muddy (arxiv 2508.01545):
+      // 99.2% positional escalation in symmetric peer setups without one.
+      const premortems: Record<string, string> = {};
+      if (mode !== "quick") {
+        const premortemPrompt = `Question: ${question}\n\nThis is the PREMORTEM phase. Your only job in this call is to list 3 specific, distinct ways your eventual answer to this question could be wrong. You will write the actual answer in a SEPARATE call after this one — not now.\n\nImagine you have already answered the question, and a year from now you discover the answer was meaningfully wrong. What are 3 specific, distinct ways it could have been wrong?\n\nOutput EXACTLY three lines, in this exact format, with NO preamble, NO answer, NO analysis, NO web search:\n\nPREMORTEM 1: <one sentence, concrete: "I might have assumed X when actually Y", not "I might be wrong">\nPREMORTEM 2: <one sentence, concrete and distinct from #1>\nPREMORTEM 3: <one sentence, concrete and distinct from #1 and #2>\n\nDo NOT write your answer to the original question here. Do NOT search the web. Do NOT add summary, conclusion, or any content beyond the three PREMORTEM lines. The actual answer is a separate call after this one.`;
+        const premortemSystem = `You are in the PREMORTEM phase of a multi-model debate. Your ONLY output is 3 PREMORTEM lines in the exact format specified — nothing else.\n\nCritical: do NOT draft the answer in this call. Do NOT search the web. Do NOT write any content beyond the three PREMORTEM lines. You will produce your actual answer in a separate call after this one. Over-producing here breaks the protocol — the premortem must precede position-taking, not co-occur with it.`;
+        const settled = await Promise.allSettled(debaters.map((m) => ask(m, premortemPrompt, premortemSystem)));
+        for (let i = 0; i < debaters.length; i++) {
+          const s = settled[i];
+          if (s.status === "rejected") {
+            // A missing premortem only costs that member its private notes.
+            console.error(`Premortem failed for ${debaters[i]}:`, s.reason);
+            continue;
+          }
+          // Only the PREMORTEM lines go forward; the raw reply is kept as evidence.
+          premortems[debaters[i]] = sanitizePremortem(s.value.response);
+          await record(0, debaters[i], "premortem", premortemPrompt, s.value, null, null);
         }
-        const result = { output: settled.value };
-        // Store sanitized version (PREMORTEM lines only) for Round 1 prompt,
-        // but persist the full raw response in the DB for inspection. Some
-        // models over-complete the premortem call by drafting a full answer;
-        // we keep their raw output as evidence but only feed the PREMORTEM
-        // lines forward so position-taking happens in Round 1, not here.
-        premortemResponses[member] = sanitizePremortem(result.output.response);
-        await insertRound(
-          sessionId,
-          0,
-          member,
-          "premortem",
-          premortemPrompt,
-          result.output.response,
-          result.output.modelId,
-          result.output.durationMs,
-          result.output.inputTokens,
-          result.output.outputTokens,
-          null
-        );
       }
 
-      // ── Round 1: Debaters answer independently (with private premortem context) ──
-      const buildRound1Prompt = (member: CouncilMember): string => {
-        const premortemContext = premortemResponses[member]
-          ? `Your private premortem (your own reflections on how you might be wrong — not shared with other models):\n${premortemResponses[member]}\n\n`
+      // ── Round 1: independent answers ──
+      const estimateFormat =
+        mode === "forecast"
+          ? `\n\nESTIMATE: <your single best estimate of ${quantity}, as a number>\nRANGE: <low> to <high> (you are 80% sure the true value is inside)`
           : "";
-        return `Question: ${question}\n\n${premortemContext}Before answering, search the web for any factual claims you intend to make. Do not answer from training data alone unless you have verified the question does not reference current or user-specific information.\n\nProvide your independent answer in this exact format:\n\nANSWER:\n<your answer — matter of fact, concise, no pontification>\n\nCONFIDENCE: <integer 0-10, your calibrated confidence in your answer>\n\nEVIDENCE THAT WOULD CHANGE MY ANSWER:\n<one specific piece of evidence that, if true, would shift your answer>`;
-      };
-
-      const round1Prompts: Record<string, string> = {};
-      const round1Batch = await Promise.all(
-        debaters.map((member) => {
-          const prompt = buildRound1Prompt(member);
-          round1Prompts[member] = prompt;
-          return ask(member, prompt, DEBATE_SYSTEM);
+      const r1Prompts: Record<string, string> = {};
+      const r1 = await Promise.all(
+        debaters.map((m) => {
+          const lens = lenses[m] ? `Your analytical method for this debate: ${lenses[m]}. Use it to reach your own honest answer; it is a way of reasoning, not a side to argue.\n\n` : "";
+          const premortem = premortems[m] ? `Your private premortem (your own reflections on how you might be wrong — not shared with other models):\n${premortems[m]}\n\n` : "";
+          r1Prompts[m] = `Question: ${question}\n\n${lens}${premortem}Before answering, search the web for any factual claims you intend to make. Do not answer from training data alone unless you have verified the question does not reference current or user-specific information.${mode === "quick" ? `\n\n${BRIEF}` : ""}\n\nProvide your independent answer in this exact format:\n\nANSWER:\n<your answer — matter of fact, concise, no pontification>\n\nCONFIDENCE: <integer 0-10, your calibrated confidence in your answer>${estimateFormat}\n\nEVIDENCE THAT WOULD CHANGE MY ANSWER:\n<one specific piece of evidence that, if true, would shift your answer>`;
+          return ask(m, r1Prompts[m], DEBATE_SYSTEM);
         })
       );
-
-      // Store Round 1 and collect responses
-      const round1Responses: Record<string, string> = {};
-      let threadId: string | undefined;
-
+      const r1Text: Record<string, string> = {};
       for (let i = 0; i < debaters.length; i++) {
-        const member = debaters[i];
-        const result = { output: round1Batch[i] };
-
-        round1Responses[member] = result.output.response;
-        const round1Confidence = parseConfidence(result.output.response);
-
-        await insertRound(
-          sessionId,
-          1,
-          member,
-          "answer",
-          round1Prompts[member],
-          result.output.response,
-          result.output.modelId,
-          result.output.durationMs,
-          result.output.inputTokens,
-          result.output.outputTokens,
-          round1Confidence
-        );
-
-        // Post to Discord (sequential — first creates thread, rest post to it)
-        if (channelId) {
-          threadId = await postDiscord(
-            channelId,
-            threadId,
-            member,
-            `Round 1 — ${label(member)}`,
-            result.output.response,
-            question
-          );
-        }
+        const m = debaters[i];
+        r1Text[m] = r1[i].response;
+        await record(1, m, "answer", r1Prompts[m], r1[i], `Round 1 — ${label(m)}`, parseConfidence(r1[i].response));
+        transcript.push(`--- Round 1 — ${label(m)} (answer${lenses[m] ? `; method: ${lenses[m]}` : ""}) ---\n${r1[i].response}`);
       }
 
-      // Save thread ID
-      if (threadId) {
-        await updateSession(sessionId, { discordThreadId: threadId });
-      }
-
-      // ── Round 2: Anonymized critique with per-reviewer order randomization ──
-      // Skip if only 1 debater (nothing to critique). For 2+, each reviewer sees
-      // peers as Response A/B/C with a per-reviewer-randomized mapping. Identity
-      // anonymization reduces sycophancy-driven belief shifts (96% IBC reduction
-      // measured on prompt-level anonymization in arxiv 2510.07517).
-      const round2Prompts: Record<string, string> = {};
-      const round2Responses: Record<string, string> = {};
-      const round2Mappings: Record<string, Record<string, string>> = {}; // reviewer -> { A: peerName, B: peerName, ... }
-
+      // ── Round 2: anonymized critique, order shuffled per reviewer ──
+      // Identity anonymization: 96% identity-bias reduction (arxiv 2510.07517).
+      const r2Text: Record<string, string> = {};
+      const letters: Record<string, Record<string, string>> = {}; // reviewer -> { A: peer }
+      const note = (m: string) =>
+        `(Note for synthesizer: ${m} saw peers as ${Object.entries(letters[m]).map(([l, p]) => `${l}=${p}`).join(", ")})`;
       if (debaters.length >= 2) {
-        const round2Batch = await Promise.all(
-          debaters.map((member) => {
-            const peers = debaters.filter((m) => m !== member);
-            const shuffledPeers = shuffleArray(peers);
-            const labels = ["A", "B", "C", "D"].slice(0, shuffledPeers.length);
-
-            const mapping: Record<string, string> = {};
-            shuffledPeers.forEach((m, idx) => {
-              mapping[labels[idx]] = m;
-            });
-            round2Mappings[member] = mapping;
-
-            const otherResponses = shuffledPeers
-              .map(
-                (m, idx) =>
-                  `Response ${labels[idx]}:\n${round1Responses[m]}`
-              )
-              .join("\n\n");
-
-            const critiquePrompt = `Original question: ${question}\n\nYour Round 1 answer:\n${round1Responses[member]}\n\nOther participants' answers (anonymized — model identities are hidden to reduce identity bias):\n${otherResponses}\n\nFor each other participant's answer:\n1. Identify their single strongest claim and briefly say why it's strong.\n2. Identify their single weakest claim and explain why it's wrong or unsupported.\n3. If their answer changes your position on anything, state what you'd revise and why.\n\nReference responses by their letter (e.g., "Response A's strongest claim is..."). Be concise. No preamble.\n\nAfter your critique, state your updated confidence in your Round 1 answer:\n\nUPDATED CONFIDENCE: <integer 0-10, your confidence in your Round 1 answer after seeing the others>`;
-            round2Prompts[member] = critiquePrompt;
-
-            return ask(member, critiquePrompt, DEBATE_SYSTEM);
+        const r2Prompts: Record<string, string> = {};
+        const r2 = await Promise.all(
+          debaters.map((m) => {
+            const peers = shuffleArray(debaters.filter((p) => p !== m));
+            letters[m] = Object.fromEntries(peers.map((p, i) => ["ABCD"[i], p]));
+            const others = peers.map((p, i) => `Response ${"ABCD"[i]}:\n${r1Text[p]}`).join("\n\n");
+            const estimate = mode === "forecast" ? `\nUPDATED ESTIMATE: <your estimate of ${quantity} now>\nUPDATED RANGE: <low> to <high>` : "";
+            r2Prompts[m] = `Original question: ${question}\n\nYour Round 1 answer:\n${r1Text[m]}\n\nOther participants' answers (anonymized — model identities are hidden to reduce identity bias):\n${others}\n\nFor each other participant's answer:\n1. Identify their single strongest claim and briefly say why it's strong.\n2. Identify their single weakest claim and explain why it's wrong or unsupported.\n3. If their answer changes your position on anything, state what you'd revise and why.\n\nReference responses by their letter (e.g., "Response A's strongest claim is..."). Be concise. No preamble.${mode === "quick" ? " Keep the whole critique under 200 words." : ""}\n\nAfter your critique, state your updated confidence in your Round 1 answer:\n\nUPDATED CONFIDENCE: <integer 0-10, your confidence in your Round 1 answer after seeing the others>${estimate}`;
+            return ask(m, r2Prompts[m], DEBATE_SYSTEM);
           })
         );
-
         for (let i = 0; i < debaters.length; i++) {
-          const member = debaters[i];
-          const result = { output: round2Batch[i] };
+          const m = debaters[i];
+          r2Text[m] = r2[i].response;
+          await record(2, m, "critique", r2Prompts[m], r2[i], `Round 2 — ${label(m)} (Critique)`, parseConfidence(r2[i].response));
+          transcript.push(`--- Round 2 — ${label(m)} (critique) ---\n${note(m)}\n${r2[i].response}`);
+        }
+        r1Confidences = debaters.map((m) => parseConfidence(r1Text[m])).filter((v): v is number => v !== null);
+        r2Confidences = debaters.map((m) => parseConfidence(r2Text[m])).filter((v): v is number => v !== null);
+      }
 
-          round2Responses[member] = result.output.response;
-          const round2Confidence = parseConfidence(result.output.response);
+      // ── Deep: reflection, then assumption maps ──
+      if (mode === "deep" && debaters.length >= 2) {
+        // Each member reads the critiques of its own answer. The rules for
+        // changing position come from the 2026 conformity and critique studies:
+        // reason before deciding, change only for a nameable flaw, and only
+        // for criticism that rests on something checkable.
+        const reflectPrompts: Record<string, string> = {};
+        const reflect = await Promise.all(
+          debaters.map((m) => {
+            const critiques = debaters
+              .filter((c) => c !== m)
+              .map((c) => {
+                const mine = Object.entries(letters[c]).find(([, p]) => p === m)?.[0];
+                return `--- A critique by another participant (in it, your answer is Response ${mine}; other letters are other participants) ---\n${r2Text[c]}`;
+              })
+              .join("\n\n");
+            reflectPrompts[m] = `Original question: ${question}\n\nYour opening answer:\n${r1Text[m]}\n\nThe other participants have critiqued every answer, including yours:\n\n${critiques}\n\nReflect before deciding anything:\n1. Reason through each criticism of your answer. Change your position only where you can name the specific flaw it exposes, and only for criticism that rests on something checkable: a source, a figure, a concrete counterexample. Being outnumbered is not a reason to change.\n2. Say what the other answers had that yours was missing, if anything.\n3. Say what you still disagree with, and what evidence would settle each disagreement.\n\nFormat:\n\nREVISED ANSWER:\n<your answer now, or "Unchanged" and one line on why>\n\nWHAT CHANGED AND WHY:\n<each change and the flaw that forced it, or "Nothing">\n\nSTILL DISAGREE:\n<each remaining disagreement and what would settle it>\n\nCONFIDENCE: <integer 0-10>`;
+            return ask(m, reflectPrompts[m], DEBATE_SYSTEM);
+          })
+        );
+        for (let i = 0; i < debaters.length; i++) {
+          const m = debaters[i];
+          await record(4, m, "reflect", reflectPrompts[m], reflect[i], `Reflection — ${label(m)}`, parseConfidence(reflect[i].response));
+          transcript.push(`--- Reflection — ${label(m)} ---\n${reflect[i].response}`);
+        }
 
-          await insertRound(
-            sessionId,
-            2,
-            member,
-            "critique",
-            round2Prompts[member],
-            result.output.response,
-            result.output.modelId,
-            result.output.durationMs,
-            result.output.inputTokens,
-            result.output.outputTokens,
-            round2Confidence
-          );
-
-          // Post to Discord
-          if (channelId && threadId) {
-            await postDiscord(
-              channelId,
-              threadId,
-              member,
-              `Round 2 — ${label(member)} (Critique)`,
-              result.output.response,
-              question
-            );
-          }
+        const mapPrompts: Record<string, string> = {};
+        const maps = await Promise.all(
+          debaters.map((m) => {
+            const others = Object.entries(letters[m]).map(([l, p]) => `Response ${l}:\n${r1Text[p]}`).join("\n\n");
+            mapPrompts[m] = `Original question: ${question}\n\nYour opening answer:\n${r1Text[m]}\n\nThe other opening answers:\n${others}\n\nDo not argue for your answer here. Map the assumptions instead.\n\nFormat:\n\nWHAT WOULD HAVE TO BE TRUE:\n<for each other response, by letter: what would have to be true for it to be the right answer, and what evidence is missing to know>\n\nMY ANSWER'S OWN RISK:\n<the risk your answer carries that the others do not>\n\nTHE SIGNAL I WOULD WATCH:\n<the one fact or metric that would tell you your answer is wrong>`;
+            return ask(m, mapPrompts[m], DEBATE_SYSTEM);
+          })
+        );
+        for (let i = 0; i < debaters.length; i++) {
+          const m = debaters[i];
+          await record(5, m, "assumptions", mapPrompts[m], maps[i], `Assumption map — ${label(m)}`, null);
+          transcript.push(`--- Assumption map — ${label(m)} ---\n${note(m)}\n${maps[i].response}`);
         }
       }
 
-      // ── Round 3: Chairman synthesis ──
-      // The chairman did not participate in Round 1 or Round 2. Round 2 critiques
-      // reference peers as "Response A/B/C..." — we annotate each critique with
-      // its per-reviewer mapping so the chairman can decode the references.
-      const allRoundsData: Array<{
-        round: number;
-        member: string;
-        role: string;
-        response: string;
-      }> = [];
-
-      for (const member of debaters) {
-        allRoundsData.push({
-          round: 1,
-          member,
-          role: "answer",
-          response: round1Responses[member],
-        });
-      }
-      for (const member of debaters) {
-        if (round2Responses[member]) {
-          const mapping = round2Mappings[member];
-          const mappingNote = mapping
-            ? `(Note for synthesizer: ${member} saw peers as ${Object.entries(
-                mapping
-              )
-                .map(([letter, name]) => `${letter}=${name}`)
-                .join(", ")})`
-            : "";
-          const annotatedResponse = mappingNote
-            ? `${mappingNote}\n${round2Responses[member]}`
-            : round2Responses[member];
-          allRoundsData.push({
-            round: 2,
-            member,
-            role: "critique",
-            response: annotatedResponse,
-          });
-        }
-      }
-
-      let synthesisPrompt = `Original question: ${question}\n\n`;
-      synthesisPrompt += `Below is the full debate transcript:\n\n`;
-      for (const round of allRoundsData) {
-        synthesisPrompt += `--- Round ${round.round} — ${label(round.member)} (${round.role}) ---\n`;
-        synthesisPrompt += `${round.response}\n\n`;
-      }
-      synthesisPrompt += `Produce the synthesis in this structure:\n\n`;
-      synthesisPrompt += `1. **What the council agrees on** — points multiple members converged on independently in Round 1, before peer review. These are high-confidence signals.\n`;
-      synthesisPrompt += `2. **Where the council clashes** — genuine disagreements that survived Round 2. Present both sides with their reasoning. Do not pick a winner here.\n`;
-      synthesisPrompt += `3. **Weakly evidenced claims** — assertions any member made that were not grounded (no citation, no reasoning, no verification mechanism). Flag confident hallucinations.\n`;
-      synthesisPrompt += `4. **Recommendation** — your best read of the answer, OR a flag that the debate did not resolve. If the latter, explain why and what would be needed to resolve.\n`;
-      synthesisPrompt += `5. **Confidence** — your stated confidence in the recommendation, on a 0-10 scale.\n`;
-
-      const synthesisOutput = await ask(
-        chairman,
-        synthesisPrompt,
-        SYNTHESIS_SYSTEM
-      );
-
-      const synthesisConfidence = parseConfidence(synthesisOutput.response);
-
-      await insertRound(
-        sessionId,
-        3,
-        chairman,
-        "synthesize",
-        synthesisPrompt,
-        synthesisOutput.response,
-        synthesisOutput.modelId,
-        synthesisOutput.durationMs,
-        synthesisOutput.inputTokens,
-        synthesisOutput.outputTokens,
-        synthesisConfidence
-      );
-
-      // Post synthesis to Discord
-      if (channelId && threadId) {
-        await postDiscord(
-          channelId,
-          threadId,
-          chairman,
-          `Round 3 — ${label(chairman)} (Synthesis)`,
-          synthesisOutput.response,
-          question
+      // ── Forecast: the members' numbers, worked out here rather than by a model ──
+      if (mode === "forecast") {
+        const rows = debaters.map((m) => ({ m, before: parseEstimate(r1Text[m], false), after: r2Text[m] ? parseEstimate(r2Text[m], true) : null }));
+        const before = rows.map((r) => r.before).filter((v): v is number => v !== null);
+        const after = rows.map((r) => r.after ?? r.before).filter((v): v is number => v !== null);
+        transcript.push(
+          `--- The members' estimates of ${quantity} ---\n${rows.map((r) => `${label(r.m)}: ${r.before ?? "none"} before critiques, ${r.after ?? "no update"} after`).join("\n")}\n` +
+            (before.length ? `Median before critiques: ${median(before)}. Median after: ${after.length ? median(after) : "n/a"}. Spread after: ${after.length ? `${Math.min(...after)} to ${Math.max(...after)}` : "n/a"}.` : "No member gave a usable estimate.")
         );
       }
-
-      // ── Compute and post confidence dispersion diagnostic ──
-      // Healthy debate: mean confidence drops + dispersion holds/widens.
-      // Groupthink warning: mean confidence rises + dispersion narrows.
-      const r1Confidences: number[] = [];
-      const r2Confidences: number[] = [];
-      for (const member of debaters) {
-        const r1c = parseConfidence(round1Responses[member]);
-        if (r1c !== null) r1Confidences.push(r1c);
-        if (round2Responses[member]) {
-          const r2c = parseConfidence(round2Responses[member]);
-          if (r2c !== null) r2Confidences.push(r2c);
-        }
-      }
-      const diagnostic = computeDispersionDiagnostic(
-        r1Confidences,
-        r2Confidences
-      );
-      const diagnosticText = formatDiagnosticForDiscord(diagnostic);
-
-      if (channelId && threadId) {
-        await postDiscord(
-          channelId,
-          threadId,
-          chairman,
-          `Round 3 — ${label(chairman)} (Synthesis)`,
-          diagnosticText,
-          question
-        );
-      }
-
-      // ── Complete ──
-      const totalDurationMs = Date.now() - startTime;
-      await updateSession(sessionId, {
-        status: "completed",
-        synthesizer: chairman,
-        synthesis: synthesisOutput.response,
-        totalDurationMs,
-      });
-
-    } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : String(error);
-      await updateSession(sessionId, {
-        status: "failed",
-        error: errorMessage,
-      });
-      throw error;
     }
+
+    // ── Synthesis: the chairman (who sat out) maps what the council established ──
+    const synthesisPrompt = `Original question: ${question}\n\nBelow is the full debate transcript:\n\n${transcript.join("\n\n")}\n\nProduce the synthesis in this structure:\n\n${STRUCTURES[mode](quantity)}\n`;
+    const synthesis = await ask(chairman, synthesisPrompt, SYNTHESIS_SYSTEM);
+    await record(3, chairman, "synthesize", synthesisPrompt, synthesis, `Round 3 — ${label(chairman)} (Synthesis)`, parseConfidence(synthesis.response));
+
+    // ── Confidence dispersion diagnostic (needs a critique round) ──
+    if (channelId && threadId && mode !== "premortem") {
+      const diagnostic = computeDispersionDiagnostic(r1Confidences, r2Confidences);
+      await postDiscord(channelId, threadId, chairman, `Round 3 — ${label(chairman)} (Synthesis)`, formatDiagnosticForDiscord(diagnostic), question);
+    }
+
+    await updateSession(sessionId, {
+      status: "completed",
+      synthesizer: chairman,
+      synthesis: synthesis.response,
+      totalDurationMs: Date.now() - startTime,
+    });
+  } catch (error) {
+    await updateSession(sessionId, {
+      status: "failed",
+      error: error instanceof Error ? error.message : String(error),
+    });
+    throw error;
   }
 }
