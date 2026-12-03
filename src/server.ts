@@ -37,7 +37,7 @@ app.get("/health", (_req, res) => {
 // ── Start a Council Debate ──
 app.post("/council", async (req, res) => {
   try {
-    const { question, members, triggeredBy, mode = "standard" } = req.body;
+    const { question, members, triggeredBy, mode = "standard", facts } = req.body;
 
     if (!question || typeof question !== "string" || !question.trim()) {
       res.status(400).json({ error: "question is required" });
@@ -58,13 +58,18 @@ app.post("/council", async (req, res) => {
       res.status(400).json({ error: `mode must be one of ${MODES.join(", ")}` });
       return;
     }
+    if (facts !== undefined && facts !== null && typeof facts !== "string") {
+      res.status(400).json({ error: "facts must be text" });
+      return;
+    }
+    const givenFacts = facts?.trim() || null;
     const source = triggeredBy || "api";
 
-    const sessionId = await createSession(question.trim(), councilMembers, source, mode as CouncilMode);
+    const sessionId = await createSession(question.trim(), councilMembers, source, mode as CouncilMode, givenFacts);
 
     // Fire and forget — the debate runs in this process and records its own
     // failure on the session; this catch only keeps a rejection from going unhandled.
-    runDebate(sessionId, question.trim(), councilMembers, mode as CouncilMode).catch((error) =>
+    runDebate(sessionId, question.trim(), councilMembers, mode as CouncilMode, givenFacts).catch((error) =>
       console.error(`Debate ${sessionId} failed:`, error)
     );
 

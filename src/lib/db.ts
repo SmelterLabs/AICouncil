@@ -25,7 +25,8 @@ export async function createSession(
   question: string,
   members: string[],
   triggeredBy: string,
-  mode: CouncilMode
+  mode: CouncilMode,
+  facts: string | null
 ): Promise<string> {
   const id = uuidv4();
   const { error } = await supabase.from("council_sessions").insert({
@@ -35,6 +36,7 @@ export async function createSession(
     members: JSON.stringify(members),
     triggered_by: triggeredBy,
     mode,
+    facts,
   });
   if (error) throw new Error(`Failed to create session: ${error.message}`);
   return id;

@@ -17,7 +17,9 @@ Critical: distinguish what you know from what you're guessing. If the question r
 
 When you make a factual claim, cite a source if you can. When you reason from your training, say "based on my training data" rather than asserting it as fact.
 
-Be concise. Use plain language.`;
+Be concise. Use plain language.
+
+Facts to take as given: when the question comes with a "Facts to take as given" section, treat every one of those facts as true for this debate, even where you would otherwise doubt it or a search result says otherwise. Do not argue with them, re-verify them or water them down; reason from them. Search the web only for what they do not settle.`;
 
 const SYNTHESIS_SYSTEM = `You are the chairman of a debate between several AI models. You did not participate in the debate. Your job is to produce a structured synthesis — a map of what the council established, what it failed to establish, and what should be trusted from the debate.
 
@@ -25,7 +27,9 @@ Treat each member's claims with skepticism. A confidently-asserted claim is not 
 
 If the debate did not actually resolve the question — for example because every member relied on assertion rather than verifiable evidence, or because key facts are user-specific and were not accessible to the council — say so explicitly rather than producing a forced answer. A flagged non-resolution is more useful than a confident wrong verdict.
 
-Bring your own perspective through the synthesis structure, not by inserting an additional debate position.`;
+Bring your own perspective through the synthesis structure, not by inserting an additional debate position.
+
+When the question comes with a "Facts to take as given" section, those facts are true for this debate. Do not list them as weakly evidenced or challenge them; judge the members on how well they reasoned from them. If a member ignored or disputed a given fact, say so.`;
 
 function ask(member: CouncilMember, prompt: string, system: string) {
   return traceLLM(
@@ -230,7 +234,7 @@ async function pickChairman(
 // Shared formats. Each mode adds to these; see TECHNICAL-GUIDE -> Modes.
 const BRIEF = "Keep the answer under 200 words: the recommendation first, then the two or three reasons that matter most.";
 
-const FRAME_SYSTEM = `You are the chairman of a multi-model debate. You will not debate; you will synthesize at the end. In this call you only set up the debate, in the exact format asked. Do not answer the question.`;
+const FRAME_SYSTEM = `You are the chairman of a multi-model debate. You will not debate; you will synthesize at the end. In this call you only set up the debate, in the exact format asked. Do not answer the question. If the question comes with facts to take as given, set the debate up on the basis that they are true.`;
 
 const STRUCTURES: Record<CouncilMode, (quantity: string) => string> = {
   standard: () => `1. **What the council agrees on** — points multiple members converged on independently in Round 1, before peer review. These are high-confidence signals.
@@ -277,9 +281,15 @@ export async function runDebate(
   sessionId: string,
   question: string,
   members: CouncilMember[],
-  mode: CouncilMode
+  mode: CouncilMode,
+  facts: string | null
 ): Promise<void> {
   const startTime = Date.now();
+  // What every model sees as "the question": Casey's facts ride along, marked
+  // as true. Discord and the page keep the bare question as the headline.
+  const posed = facts
+    ? `${question}\n\nFacts to take as given (true for this debate; reason from them, do not dispute them):\n${facts}`
+    : question;
   const channelId = process.env.COUNCIL_CHANNEL_ID;
   let threadId: string | undefined;
 
@@ -320,8 +330,8 @@ export async function runDebate(
     if (mode === "deep" || mode === "forecast") {
       const framePrompt =
         mode === "deep"
-          ? `Question: ${question}\n\nGive each debater a different analytical method suited to this question, for example base rates and the outside view, first principles, failure analysis, cost and benefit, the view of the people affected, or historical analogy. A method is a way of reasoning, not a character and not an assigned side: every debater must still give their own honest best answer. Do not make anyone a devil's advocate.\n\nThe debaters are: ${debaters.join(", ")}.\n\nOutput exactly one line per debater and nothing else:\n${debaters.map((m) => `LENS ${m}: <method name> — <one sentence on how to apply it to this question>`).join("\n")}`
-          : `Question: ${question}\n\nName the single quantity the debaters should each estimate, so their numbers can be compared: a probability in percent for a yes/no question, otherwise a number with its unit. Make it specific (what, by when, measured how).\n\nOutput exactly one line and nothing else:\nQUANTITY: <the quantity, including its unit>`;
+          ? `Question: ${posed}\n\nGive each debater a different analytical method suited to this question, for example base rates and the outside view, first principles, failure analysis, cost and benefit, the view of the people affected, or historical analogy. A method is a way of reasoning, not a character and not an assigned side: every debater must still give their own honest best answer. Do not make anyone a devil's advocate.\n\nThe debaters are: ${debaters.join(", ")}.\n\nOutput exactly one line per debater and nothing else:\n${debaters.map((m) => `LENS ${m}: <method name> — <one sentence on how to apply it to this question>`).join("\n")}`
+          : `Question: ${posed}\n\nName the single quantity the debaters should each estimate, so their numbers can be compared: a probability in percent for a yes/no question, otherwise a number with its unit. Make it specific (what, by when, measured how).\n\nOutput exactly one line and nothing else:\nQUANTITY: <the quantity, including its unit>`;
       const frame = await ask(chairman, framePrompt, FRAME_SYSTEM);
       await record(6, chairman, "frame", framePrompt, frame, null, null);
       for (const m of debaters) {
@@ -338,7 +348,7 @@ export async function runDebate(
 
     if (mode === "premortem") {
       // ── Premortem mode: a failure catalog and nothing else ──
-      const failurePrompt = `Decision or plan: ${question}\n\nAssume this was carried out and, a year from now, it has failed badly. Search the web for anything that makes a failure more or less likely. Then write the history of how it failed.\n\nFormat:\n\nFAILURE STORY:\n<one paragraph: the chain of events and the assumption that turned out wrong>\n\nFAILURE MODES:\n<3 to 5 bullets, each a specific way it fails, not "it might not work">\n\nEARLY WARNING SIGNS:\n<2 or 3 bullets: what would show up first, and roughly when>`;
+      const failurePrompt = `Decision or plan: ${posed}\n\nAssume this was carried out and, a year from now, it has failed badly. Search the web for anything that makes a failure more or less likely. Then write the history of how it failed.\n\nFormat:\n\nFAILURE STORY:\n<one paragraph: the chain of events and the assumption that turned out wrong>\n\nFAILURE MODES:\n<3 to 5 bullets, each a specific way it fails, not "it might not work">\n\nEARLY WARNING SIGNS:\n<2 or 3 bullets: what would show up first, and roughly when>`;
       const outs = await Promise.all(debaters.map((m) => ask(m, failurePrompt, DEBATE_SYSTEM)));
       for (let i = 0; i < debaters.length; i++) {
         await record(0, debaters[i], "premortem", failurePrompt, outs[i], `Premortem — ${label(debaters[i])}`, null);
@@ -351,7 +361,7 @@ export async function runDebate(
       // 99.2% positional escalation in symmetric peer setups without one.
       const premortems: Record<string, string> = {};
       if (mode !== "quick") {
-        const premortemPrompt = `Question: ${question}\n\nThis is the PREMORTEM phase. Your only job in this call is to list 3 specific, distinct ways your eventual answer to this question could be wrong. You will write the actual answer in a SEPARATE call after this one — not now.\n\nImagine you have already answered the question, and a year from now you discover the answer was meaningfully wrong. What are 3 specific, distinct ways it could have been wrong?\n\nOutput EXACTLY three lines, in this exact format, with NO preamble, NO answer, NO analysis, NO web search:\n\nPREMORTEM 1: <one sentence, concrete: "I might have assumed X when actually Y", not "I might be wrong">\nPREMORTEM 2: <one sentence, concrete and distinct from #1>\nPREMORTEM 3: <one sentence, concrete and distinct from #1 and #2>\n\nDo NOT write your answer to the original question here. Do NOT search the web. Do NOT add summary, conclusion, or any content beyond the three PREMORTEM lines. The actual answer is a separate call after this one.`;
+        const premortemPrompt = `Question: ${posed}\n\nThis is the PREMORTEM phase. Your only job in this call is to list 3 specific, distinct ways your eventual answer to this question could be wrong. You will write the actual answer in a SEPARATE call after this one — not now.\n\nImagine you have already answered the question, and a year from now you discover the answer was meaningfully wrong. What are 3 specific, distinct ways it could have been wrong?\n\nOutput EXACTLY three lines, in this exact format, with NO preamble, NO answer, NO analysis, NO web search:\n\nPREMORTEM 1: <one sentence, concrete: "I might have assumed X when actually Y", not "I might be wrong">\nPREMORTEM 2: <one sentence, concrete and distinct from #1>\nPREMORTEM 3: <one sentence, concrete and distinct from #1 and #2>\n\nDo NOT write your answer to the original question here. Do NOT search the web. Do NOT add summary, conclusion, or any content beyond the three PREMORTEM lines. The actual answer is a separate call after this one.`;
         const premortemSystem = `You are in the PREMORTEM phase of a multi-model debate. Your ONLY output is 3 PREMORTEM lines in the exact format specified — nothing else.\n\nCritical: do NOT draft the answer in this call. Do NOT search the web. Do NOT write any content beyond the three PREMORTEM lines. You will produce your actual answer in a separate call after this one. Over-producing here breaks the protocol — the premortem must precede position-taking, not co-occur with it.`;
         const settled = await Promise.allSettled(debaters.map((m) => ask(m, premortemPrompt, premortemSystem)));
         for (let i = 0; i < debaters.length; i++) {
@@ -377,7 +387,7 @@ export async function runDebate(
         debaters.map((m) => {
           const lens = lenses[m] ? `Your analytical method for this debate: ${lenses[m]}. Use it to reach your own honest answer; it is a way of reasoning, not a side to argue.\n\n` : "";
           const premortem = premortems[m] ? `Your private premortem (your own reflections on how you might be wrong — not shared with other models):\n${premortems[m]}\n\n` : "";
-          r1Prompts[m] = `Question: ${question}\n\n${lens}${premortem}Before answering, search the web for any factual claims you intend to make. Do not answer from training data alone unless you have verified the question does not reference current or user-specific information.${mode === "quick" ? `\n\n${BRIEF}` : ""}\n\nProvide your independent answer in this exact format:\n\nANSWER:\n<your answer — matter of fact, concise, no pontification>\n\nCONFIDENCE: <integer 0-10, your calibrated confidence in your answer>${estimateFormat}\n\nEVIDENCE THAT WOULD CHANGE MY ANSWER:\n<one specific piece of evidence that, if true, would shift your answer>`;
+          r1Prompts[m] = `Question: ${posed}\n\n${lens}${premortem}Before answering, search the web for any factual claims you intend to make. Do not answer from training data alone unless you have verified the question does not reference current or user-specific information.${mode === "quick" ? `\n\n${BRIEF}` : ""}\n\nProvide your independent answer in this exact format:\n\nANSWER:\n<your answer — matter of fact, concise, no pontification>\n\nCONFIDENCE: <integer 0-10, your calibrated confidence in your answer>${estimateFormat}\n\nEVIDENCE THAT WOULD CHANGE MY ANSWER:\n<one specific piece of evidence that, if true, would shift your answer>`;
           return ask(m, r1Prompts[m], DEBATE_SYSTEM);
         })
       );
@@ -403,7 +413,7 @@ export async function runDebate(
             letters[m] = Object.fromEntries(peers.map((p, i) => ["ABCD"[i], p]));
             const others = peers.map((p, i) => `Response ${"ABCD"[i]}:\n${r1Text[p]}`).join("\n\n");
             const estimate = mode === "forecast" ? `\nUPDATED ESTIMATE: <your estimate of ${quantity} now>\nUPDATED RANGE: <low> to <high>` : "";
-            r2Prompts[m] = `Original question: ${question}\n\nYour Round 1 answer:\n${r1Text[m]}\n\nOther participants' answers (anonymized — model identities are hidden to reduce identity bias):\n${others}\n\nFor each other participant's answer:\n1. Identify their single strongest claim and briefly say why it's strong.\n2. Identify their single weakest claim and explain why it's wrong or unsupported.\n3. If their answer changes your position on anything, state what you'd revise and why.\n\nReference responses by their letter (e.g., "Response A's strongest claim is..."). Be concise. No preamble.${mode === "quick" ? " Keep the whole critique under 200 words." : ""}\n\nAfter your critique, state your updated confidence in your Round 1 answer:\n\nUPDATED CONFIDENCE: <integer 0-10, your confidence in your Round 1 answer after seeing the others>${estimate}`;
+            r2Prompts[m] = `Original question: ${posed}\n\nYour Round 1 answer:\n${r1Text[m]}\n\nOther participants' answers (anonymized — model identities are hidden to reduce identity bias):\n${others}\n\nFor each other participant's answer:\n1. Identify their single strongest claim and briefly say why it's strong.\n2. Identify their single weakest claim and explain why it's wrong or unsupported.\n3. If their answer changes your position on anything, state what you'd revise and why.\n\nReference responses by their letter (e.g., "Response A's strongest claim is..."). Be concise. No preamble.${mode === "quick" ? " Keep the whole critique under 200 words." : ""}\n\nAfter your critique, state your updated confidence in your Round 1 answer:\n\nUPDATED CONFIDENCE: <integer 0-10, your confidence in your Round 1 answer after seeing the others>${estimate}`;
             return ask(m, r2Prompts[m], DEBATE_SYSTEM);
           })
         );
@@ -433,7 +443,7 @@ export async function runDebate(
                 return `--- A critique by another participant (in it, your answer is Response ${mine}; other letters are other participants) ---\n${r2Text[c]}`;
               })
               .join("\n\n");
-            reflectPrompts[m] = `Original question: ${question}\n\nYour opening answer:\n${r1Text[m]}\n\nThe other participants have critiqued every answer, including yours:\n\n${critiques}\n\nReflect before deciding anything:\n1. Reason through each criticism of your answer. Change your position only where you can name the specific flaw it exposes, and only for criticism that rests on something checkable: a source, a figure, a concrete counterexample. Being outnumbered is not a reason to change.\n2. Say what the other answers had that yours was missing, if anything.\n3. Say what you still disagree with, and what evidence would settle each disagreement.\n\nFormat:\n\nREVISED ANSWER:\n<your answer now, or "Unchanged" and one line on why>\n\nWHAT CHANGED AND WHY:\n<each change and the flaw that forced it, or "Nothing">\n\nSTILL DISAGREE:\n<each remaining disagreement and what would settle it>\n\nCONFIDENCE: <integer 0-10>`;
+            reflectPrompts[m] = `Original question: ${posed}\n\nYour opening answer:\n${r1Text[m]}\n\nThe other participants have critiqued every answer, including yours:\n\n${critiques}\n\nReflect before deciding anything:\n1. Reason through each criticism of your answer. Change your position only where you can name the specific flaw it exposes, and only for criticism that rests on something checkable: a source, a figure, a concrete counterexample. Being outnumbered is not a reason to change.\n2. Say what the other answers had that yours was missing, if anything.\n3. Say what you still disagree with, and what evidence would settle each disagreement.\n\nFormat:\n\nREVISED ANSWER:\n<your answer now, or "Unchanged" and one line on why>\n\nWHAT CHANGED AND WHY:\n<each change and the flaw that forced it, or "Nothing">\n\nSTILL DISAGREE:\n<each remaining disagreement and what would settle it>\n\nCONFIDENCE: <integer 0-10>`;
             return ask(m, reflectPrompts[m], DEBATE_SYSTEM);
           })
         );
@@ -447,7 +457,7 @@ export async function runDebate(
         const maps = await Promise.all(
           debaters.map((m) => {
             const others = Object.entries(letters[m]).map(([l, p]) => `Response ${l}:\n${r1Text[p]}`).join("\n\n");
-            mapPrompts[m] = `Original question: ${question}\n\nYour opening answer:\n${r1Text[m]}\n\nThe other opening answers:\n${others}\n\nDo not argue for your answer here. Map the assumptions instead.\n\nFormat:\n\nWHAT WOULD HAVE TO BE TRUE:\n<for each other response, by letter: what would have to be true for it to be the right answer, and what evidence is missing to know>\n\nMY ANSWER'S OWN RISK:\n<the risk your answer carries that the others do not>\n\nTHE SIGNAL I WOULD WATCH:\n<the one fact or metric that would tell you your answer is wrong>`;
+            mapPrompts[m] = `Original question: ${posed}\n\nYour opening answer:\n${r1Text[m]}\n\nThe other opening answers:\n${others}\n\nDo not argue for your answer here. Map the assumptions instead.\n\nFormat:\n\nWHAT WOULD HAVE TO BE TRUE:\n<for each other response, by letter: what would have to be true for it to be the right answer, and what evidence is missing to know>\n\nMY ANSWER'S OWN RISK:\n<the risk your answer carries that the others do not>\n\nTHE SIGNAL I WOULD WATCH:\n<the one fact or metric that would tell you your answer is wrong>`;
             return ask(m, mapPrompts[m], DEBATE_SYSTEM);
           })
         );
@@ -471,7 +481,7 @@ export async function runDebate(
     }
 
     // ── Synthesis: the chairman (who sat out) maps what the council established ──
-    const synthesisPrompt = `Original question: ${question}\n\nBelow is the full debate transcript:\n\n${transcript.join("\n\n")}\n\nProduce the synthesis in this structure:\n\n${STRUCTURES[mode](quantity)}\n`;
+    const synthesisPrompt = `Original question: ${posed}\n\nBelow is the full debate transcript:\n\n${transcript.join("\n\n")}\n\nProduce the synthesis in this structure:\n\n${STRUCTURES[mode](quantity)}\n`;
     const synthesis = await ask(chairman, synthesisPrompt, SYNTHESIS_SYSTEM);
     await record(3, chairman, "synthesize", synthesisPrompt, synthesis, `Round 3 — ${label(chairman)} (Synthesis)`, parseConfidence(synthesis.response));
 

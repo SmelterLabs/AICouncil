@@ -209,6 +209,7 @@ Cloud Postgres via Supabase free tier. The service on Forge is its only writer.
 | `synthesizer` | text | Which LLM produced the synthesis (rotated) |
 | `synthesis` | text | Final synthesized answer (Round 3) |
 | `total_duration_ms` | integer | Wall-clock time for entire debate |
+| `facts` | text | Casey's facts to take as given, passed to every model as true (added 2026-12-02; null when none) |
 | `mode` | text NOT NULL | `quick`, `standard` (default), `deep`, `forecast`, `premortem` (added 2026-12-02) |
 | `triggered_by` | text NOT NULL | Source: `api`, `web` (`discord` appears only on rows from before the Discord trigger was retired 2026-08-22) |
 | `discord_thread_id` | text | Discord thread ID if results were posted |
@@ -238,7 +239,7 @@ Cloud Postgres via Supabase free tier. The service on Forge is its only writer.
 
 ```
 POST /council
-  Body: { question: string, members?: string[], mode?: "quick" | "standard" | "deep" | "forecast" | "premortem" }
+  Body: { question: string, facts?: string, members?: string[], mode?: "quick" | "standard" | "deep" | "forecast" | "premortem" }
   Returns: { sessionId: string, status: "pending" }
   Triggers the orchestrate task. Returns immediately.
 

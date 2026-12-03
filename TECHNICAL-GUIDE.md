@@ -70,6 +70,16 @@ Choices that came from the 2026-12-02 research (vault `Archive/council-improveme
 
 Forecast numbers are parsed from `ESTIMATE:` and `UPDATED ESTIMATE:` lines by `parseEstimate` (server) and `Council.estimateOf` (page); a member that writes no number is shown as a dash and left out of the median.
 
+## Facts to take as given
+
+`POST /council` takes an optional `facts` string, stored in `council_sessions.facts` (added 2026-12-02, null when none). It exists so Casey can fix premises the models must not second-guess, and compare runs that differ only in those premises.
+
+- Every prompt a model sees (frame, premortem, answer, critique, reflection, assumption map, synthesis) gets the question followed by a "Facts to take as given" block. `posed` in `runDebate` builds it; Discord and the page headline keep the bare question.
+- `DEBATE_SYSTEM` tells debaters to treat the facts as true even where they doubt them or a search disagrees, and to search only for what the facts leave open. `SYNTHESIS_SYSTEM` tells the chair not to list them as weakly evidenced and to call out a member that ignored one.
+- The debate page shows the facts in a gold box and a "Run again with changed facts" link (`index.html?from=<id>`), which pre-fills the question, facts, format and members.
+- First test, 2026-12-02 (session `5abbcfd2-1fec-488e-9d35-eab733a50e85`, quick mode): the "single 2 TB drive, ZFS or ext4" question that had come back ext4 that morning came back ZFS from all three members once the facts said two mirrored drives, ZFS-root installer default and existing ZFS backups. No member disputed a fact; the chair noted it went by the facts over the question's "single drive" wording.
+- The facts go to every vendor, including Google through the Gemini member. No account numbers, credentials or private records.
+
 ## Members and models
 
 `src/lib/llm-client.ts` is the source of truth.

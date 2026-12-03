@@ -34,6 +34,14 @@ curl -X POST https://forge.tail3b3988.ts.net:8449/council \
   -d '{"question": "Your question here"}'
 ```
 
+## Facts to take as given
+
+Under the question there is an optional box for facts. Every model treats what you put there as true and reasons from it, even where it would otherwise doubt it. Use it when the answer depends on your situation ("the server has two drives", "I have $40K to spend") and you don't want the models guessing or arguing about it.
+
+To see how the answer depends on a fact, open a finished debate and click "Run again with changed facts": the home page comes back filled in, you change a fact, and start it again.
+
+The facts go to all four vendors, so leave out account numbers and anything private.
+
 ## Choosing a Format
 
 Pick one on the home page, or put the mode first in the slash command (`/council deep Should I...`). From Hermes, the `council` skill does the same (`/council premortem ...`).

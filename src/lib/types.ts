@@ -24,6 +24,7 @@ export interface CouncilSession {
   status: SessionStatus;
   members: string; // JSON array, e.g. '["gemini","claude"]'
   mode: CouncilMode;
+  facts: string | null; // Casey's facts to take as given; null when none
   synthesizer: string | null;
   synthesis: string | null;
   total_duration_ms: number | null;

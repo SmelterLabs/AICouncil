@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AI Council</title>
-  <link rel="stylesheet" href="style.css?v=4">
+  <link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
   <header class="wrap nav">
@@ -19,6 +19,10 @@
         <div class="topic-body">
           <textarea id="question" placeholder="What should the council argue about?" required></textarea>
         </div>
+      </div>
+      <div class="facts-box">
+        <label for="facts">Facts to take as given <span>(optional)</span></label>
+        <textarea id="facts" placeholder="One per line. Every model treats these as true and reasons from them, even where it would doubt them."></textarea>
       </div>
       <fieldset class="formats">
         <legend>Format</legend>
@@ -49,7 +53,7 @@
     </section>
   </main>
 
-  <script src="council.js?v=4"></script>
+  <script src="council.js?v=6"></script>
   <script>
     const { name, color, esc } = Council;
     const form = document.getElementById("ask");
@@ -81,6 +85,8 @@
       start.textContent = "Starting";
       error.hidden = true;
       const body = { question: question.value.trim(), triggeredBy: "web", mode: mode() };
+      const facts = document.getElementById("facts").value.trim();
+      if (facts) body.facts = facts;
       if (picked().length < 4) body.members = picked();
       const res = await fetch("/council", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
         .catch(() => null);
@@ -95,6 +101,24 @@
       start.textContent = "Start debate";
       ready();
     });
+
+    // "Run again with changed facts" opens this page with ?from=<debate id>:
+    // the question, facts, format and members come back ready to edit.
+    const from = new URLSearchParams(location.search).get("from");
+    if (from) {
+      fetch(`/council/${encodeURIComponent(from)}`).then((r) => (r.ok ? r.json() : null)).then((s) => {
+        if (!s) return;
+        question.value = s.question;
+        document.getElementById("facts").value = s.facts || "";
+        const pick = form.querySelector(`input[name="mode"][value="${s.mode || "standard"}"]`);
+        if (pick) pick.checked = true;
+        const chosen = JSON.parse(s.members);
+        form.querySelectorAll(".pick input").forEach((el) => { el.checked = chosen.includes(el.value); });
+        showMode();
+        ready();
+        document.getElementById("facts").focus();
+      });
+    }
 
     const list = document.getElementById("list");
     const more = document.getElementById("more");
@@ -112,7 +136,7 @@
       const who = members.map((m) => `<i class="who-dot" style="--c:${color(m)}" title="${esc(name(m))}"></i>`).join("");
       return `<a class="row${s.status === "failed" ? " failed" : ""}" href="session.html?id=${encodeURIComponent(s.id)}">
         <time>${Council.when(s.created_at)}</time>
-        <div><h3>${esc(s.question)}</h3><p>${s.mode && s.mode !== "standard" && Council.MODES[s.mode] ? `<span class="tag">${esc(Council.MODES[s.mode].name)}</span> · ` : ""}${who} ${esc(members.map(name).join(", "))}${chair && s.status === "completed" ? ` · ${esc(name(chair))} chaired` : ""}</p></div>
+        <div><h3>${esc(s.question)}</h3><p>${s.facts ? `<span class="tag">Facts given</span> · ` : ""}${s.mode && s.mode !== "standard" && Council.MODES[s.mode] ? `<span class="tag">${esc(Council.MODES[s.mode].name)}</span> · ` : ""}${who} ${esc(members.map(name).join(", "))}${chair && s.status === "completed" ? ` · ${esc(name(chair))} chaired` : ""}</p></div>
         <div class="row-end">${end}</div>
       </a>`;
     }

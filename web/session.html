@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Debate · AI Council</title>
-  <link rel="stylesheet" href="style.css?v=4">
+  <link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
   <header class="wrap nav">
@@ -19,7 +19,7 @@
     <div class="wrap"><p class="empty">Loading the debate.</p></div>
   </main>
 
-  <script src="council.js?v=4"></script>
+  <script src="council.js?v=6"></script>
   <script>
     const { name, color, esc, md } = Council;
     const id = new URLSearchParams(location.search).get("id");
@@ -44,6 +44,10 @@
       }
       if (running) setTimeout(load, 5000);
     }
+
+    // Facts written one per line read as a list, not one run-on paragraph.
+    const factList = (text) => text.split(/\r?\n/).filter((l) => l.trim())
+      .map((l) => (/^\s*([-*]|\d+[.)])\s/.test(l) ? l : `- ${l.trim()}`)).join("\n");
 
     const strap = (m, right, seg, sub, meta, body) => `
       <article class="strap${right ? " r" : ""}" data-m="${esc(m)}" data-seg="${seg}" style="--c:${color(m)}">
@@ -95,7 +99,8 @@
             ${q.length > 600 ? `<button class="linkish" id="whole-question">Show the whole question</button>` : ""}
           </div>
         </div>
-        <p class="facts">${esc(facts)}</p>`;
+        ${s.facts ? `<section class="given"><h2 class="caps">Facts taken as given</h2><div class="md">${md(factList(s.facts))}</div></section>` : ""}
+        <p class="facts">${esc(facts)}${running ? "" : ` · <a href="index.html?from=${encodeURIComponent(s.id)}">Run again with changed facts</a>`}</p>`;
 
       // ----- notices -----
       if (running) {
