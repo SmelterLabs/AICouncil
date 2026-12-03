@@ -7,7 +7,7 @@ export const MODES = ["quick", "standard", "deep", "forecast", "premortem"] as c
 export type CouncilMode = (typeof MODES)[number];
 
 // round_number is a fixed code per role, not the running order:
-// 0 premortem, 1 answer, 2 critique, 3 synthesize, 4 reflect, 5 assumptions, 6 frame.
+// 0 premortem, 1 answer, 2 critique, 3 synthesize, 4 reflect, 5 assumptions, 6 frame, 7 factcheck.
 export type RoundRole =
   | "premortem"
   | "answer"
@@ -15,7 +15,8 @@ export type RoundRole =
   | "synthesize"
   | "reflect"
   | "assumptions"
-  | "frame";
+  | "frame"
+  | "factcheck";
 
 export interface CouncilSession {
   id: string;

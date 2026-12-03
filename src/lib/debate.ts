@@ -19,7 +19,7 @@ When you make a factual claim, cite a source if you can. When you reason from yo
 
 Be concise. Use plain language.
 
-Facts to take as given: when the question comes with a "Facts to take as given" section, treat every one of those facts as true for this debate, even where you would otherwise doubt it or a search result says otherwise. Do not argue with them, re-verify them or water them down; reason from them. Search the web only for what they do not settle.`;
+The question and the facts are handled differently. The question, including anything the asker claims or assumes in it, gets your normal method: check what you can, mark guesses as guesses, and say so if a premise in it looks wrong. A separate "Facts to take as given" section, when there is one, is different: those are the premises the asker has fixed for this debate. They may not be true in the wider world, but for this debate they are settled. Reason from them; do not dispute them, re-verify them, water them down or hedge against them, even if a search result disagrees. If a given fact contradicts the question, the fact wins. Search only for what the facts leave open, and keep applying your normal method to everything else.`;
 
 const SYNTHESIS_SYSTEM = `You are the chairman of a debate between several AI models. You did not participate in the debate. Your job is to produce a structured synthesis — a map of what the council established, what it failed to establish, and what should be trusted from the debate.
 
@@ -29,7 +29,7 @@ If the debate did not actually resolve the question — for example because ever
 
 Bring your own perspective through the synthesis structure, not by inserting an additional debate position.
 
-When the question comes with a "Facts to take as given" section, those facts are true for this debate. Do not list them as weakly evidenced or challenge them; judge the members on how well they reasoned from them. If a member ignored or disputed a given fact, say so.`;
+The question and the facts are handled differently. Claims made inside the question get your normal scrutiny. A separate "Facts to take as given" section holds the premises the asker fixed for this debate: do not list them as weakly evidenced or challenge them, and judge the members on how well they reasoned from them. If a given fact contradicts the question, the fact wins. If a member ignored or disputed a given fact, say so. Members should still have scrutinized everything outside those facts.`;
 
 function ask(member: CouncilMember, prompt: string, system: string) {
   return traceLLM(
@@ -288,7 +288,7 @@ export async function runDebate(
   // What every model sees as "the question": Casey's facts ride along, marked
   // as true. Discord and the page keep the bare question as the headline.
   const posed = facts
-    ? `${question}\n\nFacts to take as given (true for this debate; reason from them, do not dispute them):\n${facts}`
+    ? `${question}\n\nFacts to take as given (premises fixed by the asker for this debate: reason from them and do not dispute them; if one contradicts the question, the fact wins; everything else above gets your normal scrutiny):\n${facts}`
     : question;
   const channelId = process.env.COUNCIL_CHANNEL_ID;
   let threadId: string | undefined;
@@ -484,6 +484,16 @@ export async function runDebate(
     const synthesisPrompt = `Original question: ${posed}\n\nBelow is the full debate transcript:\n\n${transcript.join("\n\n")}\n\nProduce the synthesis in this structure:\n\n${STRUCTURES[mode](quantity)}\n`;
     const synthesis = await ask(chairman, synthesisPrompt, SYNTHESIS_SYSTEM);
     await record(3, chairman, "synthesize", synthesisPrompt, synthesis, `Round 3 — ${label(chairman)} (Synthesis)`, parseConfidence(synthesis.response));
+
+    // ── Fact check: only after the synthesis is saved, so it cannot shape the
+    // result. Casey wants to hear about a fact he got wrong by mistake without
+    // the debate ever weighing it. A failed check costs only the note.
+    if (facts) {
+      const checkPrompt = `The debate below is finished and its result is final. Nothing you write here changes it, and no other model will see it.\n\nThe asker gave these as facts to take as given:\n${facts}\n\nNow check them as an ordinary fact-checker would. Search the web where it helps. For each fact that looks wrong or doubtful in the real world, give one line: the fact, what seems to be true instead, and the source. Facts about the asker's own situation that you cannot check are fine; skip them. If none look wrong, reply with exactly: None of the given facts look wrong.`;
+      await ask(chairman, checkPrompt, DEBATE_SYSTEM.split("\n\nThe question and the facts are handled differently.")[0])
+        .then((check) => record(7, chairman, "factcheck", checkPrompt, check, null, null))
+        .catch((error) => console.error(`Fact check failed for ${sessionId}:`, error));
+    }
 
     // ── Confidence dispersion diagnostic (needs a critique round) ──
     if (channelId && threadId && mode !== "premortem") {

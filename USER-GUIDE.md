@@ -40,6 +40,8 @@ Under the question there is an optional box for facts. Every model treats what y
 
 To see how the answer depends on a fact, open a finished debate and click "Run again with changed facts": the home page comes back filled in, you change a fact, and start it again.
 
+After the debate is over, the chair checks your facts and the page lists any that look wrong, under the facts box. That check runs only after the result is written, so it never changes the answer; it's there to catch a fact you got wrong by mistake.
+
 The facts go to all four vendors, so leave out account numbers and anything private.
 
 ## Choosing a Format

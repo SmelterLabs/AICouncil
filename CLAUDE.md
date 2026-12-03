@@ -221,9 +221,9 @@ Cloud Postgres via Supabase free tier. The service on Forge is its only writer.
 |---|---|---|
 | `id` | uuid (PK) | Round entry ID |
 | `session_id` | uuid NOT NULL (FK) | Parent session |
-| `round_number` | integer NOT NULL | Fixed code per role: 0 premortem, 1 answer, 2 critique, 3 synthesis, 4 reflection, 5 assumption map, 6 frame |
+| `round_number` | integer NOT NULL | Fixed code per role: 0 premortem, 1 answer, 2 critique, 3 synthesis, 4 reflection, 5 assumption map, 6 frame, 7 fact check |
 | `member` | text NOT NULL | `gemini`, `claude`, etc. |
-| `role` | text NOT NULL | `premortem`, `answer`, `critique`, `synthesize`, `reflect`, `assumptions`, `frame` |
+| `role` | text NOT NULL | `premortem`, `answer`, `critique`, `synthesize`, `reflect`, `assumptions`, `frame`, `factcheck` |
 | `prompt` | text NOT NULL | Full prompt sent to LLM (for reproducibility) |
 | `response` | text NOT NULL | The LLM's response |
 | `model_id` | text NOT NULL | Exact model ID used |

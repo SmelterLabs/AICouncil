@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Debate · AI Council</title>
-  <link rel="stylesheet" href="style.css?v=6">
+  <link rel="stylesheet" href="style.css?v=7">
 </head>
 <body>
   <header class="wrap nav">
@@ -19,7 +19,7 @@
     <div class="wrap"><p class="empty">Loading the debate.</p></div>
   </main>
 
-  <script src="council.js?v=6"></script>
+  <script src="council.js?v=7"></script>
   <script>
     const { name, color, esc, md } = Council;
     const id = new URLSearchParams(location.search).get("id");
@@ -68,6 +68,7 @@
       const premortems = inOrder("premortem"), answers = inOrder("answer"), critiques = inOrder("critique");
       const reflections = inOrder("reflect"), maps = inOrder("assumptions");
       const frame = s.rounds.find((r) => r.role === "frame");
+      const check = s.rounds.find((r) => r.role === "factcheck");
       const mode = s.mode || "standard";
       const M = Council.MODES[mode] || Council.MODES.standard;
       const lensOf = (m) => {
@@ -99,7 +100,7 @@
             ${q.length > 600 ? `<button class="linkish" id="whole-question">Show the whole question</button>` : ""}
           </div>
         </div>
-        ${s.facts ? `<section class="given"><h2 class="caps">Facts taken as given</h2><div class="md">${md(factList(s.facts))}</div></section>` : ""}
+        ${s.facts ? `<section class="given"><h2 class="caps">Facts taken as given</h2><div class="md">${md(factList(s.facts))}</div>${check ? `<div class="checked"><h3>Checked after the debate. This did not affect the result.</h3><div class="md">${md(check.response)}</div></div>` : ""}</section>` : ""}
         <p class="facts">${esc(facts)}${running ? "" : ` · <a href="index.html?from=${encodeURIComponent(s.id)}">Run again with changed facts</a>`}</p>`;
 
       // ----- notices -----
@@ -110,6 +111,7 @@
         else if (!critiques.length && debaters.length > 1) doing = "The members are critiquing each other";
         else if (mode === "deep" && !reflections.length) doing = "The members are reflecting on the critiques";
         else if (mode === "deep" && !maps.length) doing = "The members are mapping each other's assumptions";
+        else if (s.facts && s.rounds.some((r) => r.role === "synthesize")) doing = `${name(chair)} is checking the given facts`;
         else doing = `${name(chair)} is writing the synthesis`;
         html += `<div class="notice"><i class="pulse"></i><span class="caps gold">On air</span><p>${esc(doing)}. ${esc(M.name)} takes ${esc(M.time.toLowerCase())} and this page updates itself.</p></div>`;
       }
@@ -264,7 +266,7 @@
 
       // ----- run details -----
       if (s.rounds.length) {
-        const label = { frame: "Setup", premortem: "Premortem", answer: "Answer", critique: "Critique", reflect: "Reflection", assumptions: "Assumption map", synthesize: "Synthesis" };
+        const label = { factcheck: "Fact check", frame: "Setup", premortem: "Premortem", answer: "Answer", critique: "Critique", reflect: "Reflection", assumptions: "Assumption map", synthesize: "Synthesis" };
         const order = Object.keys(label);
         const rows = [...s.rounds].sort((a, b) => order.indexOf(a.role) - order.indexOf(b.role));
         const num = (n) => (n == null ? "" : n.toLocaleString());
