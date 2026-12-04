@@ -2,7 +2,7 @@
 
 > ⚠️ **Partially stale — this project is not actively maintained.** The debate-flow description below predates the 2026-05-26 redesign (which added a private premortem round, anonymized critiques, chairman recusal from the debate, and a confidence-dispersion diagnostic posted to Discord), and the member/model/pricing details are unmaintained. **CLAUDE.md is the current reference** for how debates actually run. **Also stale: the "From Discord" `!council` method below is retired — the ChemAI bot was deleted 2026-08-22.**
 
-> **Runs on Forge (since 2026-12-02).** One service on Forge, members on subscription CLIs; `master` is this build (merged 2026-12-04). The Railway project was deleted 2026-12-04. Leftover Trigger.dev and metered-key cleanup: TECHNICAL-GUIDE → Cutover checklist.
+> **Runs on Forge (since 2026-12-02).** One service on Forge, members on subscription CLIs; `master` is this build (merged 2026-12-04). The Railway project was deleted 2026-12-04. The Trigger.dev project and the metered API keys were deleted the same day.
 
 AI Council is a structured debate engine. Ask a question, and 4 AI models (Gemini, Claude, Grok, GPT) independently answer it, critique each other's positions, and produce a synthesized final answer.
 

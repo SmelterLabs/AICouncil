@@ -2,7 +2,7 @@
 
 ## What This Is
 
-> **Runs on Forge (since 2026-12-02).** One service on Forge, members on subscription CLIs; `master` is this build (merged 2026-12-04). The Railway project was deleted 2026-12-04. Leftover Trigger.dev and metered-key cleanup: TECHNICAL-GUIDE → Cutover checklist.
+> **Runs on Forge (since 2026-12-02).** One service on Forge, members on subscription CLIs; `master` is this build (merged 2026-12-04). The Railway project was deleted 2026-12-04. The Trigger.dev project and the metered API keys were deleted the same day.
 
 A structured debate engine where multiple LLMs independently answer a question, critique each other's positions across multiple rounds, and produce a synthesized final answer highlighting agreement and dissent. Built with TypeScript, Express and Supabase (Postgres); each member is called through its vendor's subscription command-line agent, not a metered API.
 
