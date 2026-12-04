@@ -1,6 +1,6 @@
 # AI Council — Technical Guide
 
-> **Cutover in progress (2026-12-02).** This guide describes the Forge build on branch `forge-subscription`. The service runs on Forge with all four members signed in; the first full debate there completed 2026-12-02 (session `df184077-e970-49b6-9203-05df5f7127c2`, 277 s) and `/council` now points at Forge. The old Railway + Trigger.dev deployment still exists and still serves `master`. Remaining steps are under [Cutover checklist](#cutover-checklist).
+> **Runs on Forge since 2026-12-02.** `master` is the Forge build (merged 2026-12-04, PR #4). The first full debate there completed 2026-12-02 (session `df184077-e970-49b6-9203-05df5f7127c2`, 277 s), `/council` points at Forge, and all four members answered a sign-in check on Forge 2026-12-04. The Railway project `ai-council` is disconnected from GitHub and scheduled for deletion (final 2026-12-06). What is still open is under [Cutover checklist](#cutover-checklist).
 
 ## What changed on 2026-12-02
 
@@ -269,8 +269,8 @@ Hermes has a `council` skill (default profile, `skills/productivity/council`) th
 3. Done: one real debate on Forge completed.
 4. Done: `~/.claude/commands/council.md` points at Forge.
 5. Confirm on the provider consoles that the debate drew on the plans, not on a metered balance.
-6. After Casey has seen it work: delete the Railway service and the Trigger.dev project, remove the GitHub secret `TRIGGER_ACCESS_TOKEN`, and retire the metered keys `GEMINI_API_KEY_AICOUNCIL`, `OPENAI_API_KEY_AICOUNCIL`, `XAI_API_KEY_AICOUNCIL`, `TRIGGER_SECRET_KEY_AICOUNCIL` (find the Council's Anthropic key by listing names; there is no bare `ANTHROPIC_API_KEY`).
-7. Merge `forge-subscription` to `master` only after the Railway service is gone: Railway still auto-deploys `master`, and this code cannot run there.
+6. Done 2026-12-04: Railway project `ai-council` (`0362a6a4-9f07-4a1e-b4f0-4baee9736980`) disconnected from the repo and deleted (Railway finalises on 2026-12-06; only `utq` remains on Railway). Still open, waiting on Casey: delete the Trigger.dev project, remove the GitHub secret `TRIGGER_ACCESS_TOKEN`, and retire the metered keys `GEMINI_API_KEY_AICOUNCIL`, `OPENAI_API_KEY_AICOUNCIL`, `XAI_API_KEY_AICOUNCIL`, `TRIGGER_SECRET_KEY_AICOUNCIL` (find the Council's Anthropic key by listing names; there is no bare `ANTHROPIC_API_KEY`).
+7. Done 2026-12-04: `forge-subscription` merged to `master` after the Railway repo link was removed. The Trigger.dev deploy workflow is gone with it, so a push to `master` deploys nothing; deploy to Forge with `bash deploy/deploy.sh`.
 
 ## Gotchas
 

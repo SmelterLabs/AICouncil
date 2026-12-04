@@ -2,7 +2,7 @@
 
 ## What This Is
 
-> **Cutover in progress (2026-12-02).** This file describes the Forge build on branch `forge-subscription`: one service on Forge, members on subscription CLIs. Since 2026-12-02 `/council` points at Forge. The old Railway + Trigger.dev deployment still exists and still serves `master` until it is deleted. Remaining steps: TECHNICAL-GUIDE → Cutover checklist.
+> **Runs on Forge (since 2026-12-02).** One service on Forge, members on subscription CLIs; `master` is this build (merged 2026-12-04). The Railway project was deleted 2026-12-04. Leftover Trigger.dev and metered-key cleanup: TECHNICAL-GUIDE → Cutover checklist.
 
 A structured debate engine where multiple LLMs independently answer a question, critique each other's positions across multiple rounds, and produce a synthesized final answer highlighting agreement and dissent. Built with TypeScript, Express and Supabase (Postgres); each member is called through its vendor's subscription command-line agent, not a metered API.
 
@@ -168,7 +168,7 @@ Always run `npm run build` to verify — NOT `npx tsc --noEmit` (that ignores `s
 
 `bash deploy/deploy.sh` from the repo root on the PC copies the working tree to Forge, builds it and restarts `aicouncil.service`. Nothing deploys on `git push` any more. A restart fails any debate in flight. Forge layout, the service user and the tailnet address are in TECHNICAL-GUIDE → Forge layout.
 
-Until the old Railway service is deleted it still auto-deploys `master`, and this code cannot run there: merge to `master` only after it is gone.
+`master` deploys nothing on push (Railway deleted and the Trigger.dev workflow removed 2026-12-04); deploy to Forge with `bash deploy/deploy.sh`.
 
 ## Environment Variables
 
