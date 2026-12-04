@@ -4,6 +4,7 @@ import {
   CouncilSession,
   CouncilRound,
   CouncilMember,
+  CouncilMode,
   SessionStatus,
   RoundRole,
   SessionWithRounds,
@@ -23,7 +24,9 @@ const supabase = createClient(supabaseUrl, supabaseKey);
 export async function createSession(
   question: string,
   members: string[],
-  triggeredBy: string
+  triggeredBy: string,
+  mode: CouncilMode,
+  facts: string | null
 ): Promise<string> {
   const id = uuidv4();
   const { error } = await supabase.from("council_sessions").insert({
@@ -32,6 +35,8 @@ export async function createSession(
     status: "pending",
     members: JSON.stringify(members),
     triggered_by: triggeredBy,
+    mode,
+    facts,
   });
   if (error) throw new Error(`Failed to create session: ${error.message}`);
   return id;
@@ -66,6 +71,20 @@ export async function updateSession(
     .update(updateData)
     .eq("id", id);
   if (error) throw new Error(`Failed to update session: ${error.message}`);
+}
+
+export async function failInterruptedSessions(): Promise<number> {
+  const { data, error } = await supabase
+    .from("council_sessions")
+    .update({
+      status: "failed",
+      error: "The service restarted while this debate was running.",
+    })
+    .in("status", ["pending", "in_progress"])
+    .select("id");
+  if (error)
+    throw new Error(`Failed to mark interrupted sessions: ${error.message}`);
+  return data.length;
 }
 
 export async function getSession(

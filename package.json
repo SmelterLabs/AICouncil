@@ -5,20 +5,13 @@
   "main": "dist/server.js",
   "scripts": {
     "dev": "tsx --env-file=.env src/server.ts",
-    "trigger:dev": "npx trigger.dev@latest dev",
     "build": "tsc",
     "start": "node dist/server.js"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.80.0",
-    "@arizeai/openinference-instrumentation-anthropic": "^0.1.7",
-    "@arizeai/openinference-instrumentation-openai": "^4.0.5",
-    "@google/genai": "^1.46.0",
     "@supabase/supabase-js": "^2.99.3",
-    "@trigger.dev/sdk": "^4.4.3",
     "express": "^4.21.0",
     "langfuse": "^3.38.6",
-    "openai": "^6.32.0",
     "uuid": "^11.0.0"
   },
   "devDependencies": {

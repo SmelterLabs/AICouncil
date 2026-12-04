@@ -1,220 +1,194 @@
 # AI Council — Technical Guide
 
-> ⚠️ **Not actively maintained.** The model IDs below were refreshed in the code on 2026-10-08 (commit 42a2ca0, "Council models to current generation"); the current IDs come from the later commits 465b8ab (Claude Fable 5.1) and 49ae996 (Gemini 4 Argon, 2026-10-30); the rest of the project is still not actively maintained. These commits were pushed to origin/master (the public GitHub repo) 2026-10-30; Casey kept it 2026-11-06; deployed runtime models unverified (Railway and Trigger.dev deploy on push to master, but nobody has checked the live deploy). `src/lib/llm-client.ts` is the source of truth for model IDs; apart from the Gemini rates noted under Models, per-model rates are not recorded here.
+> **Cutover in progress (2026-12-02).** This guide describes the Forge build on branch `forge-subscription`. The service runs on Forge with all four members signed in; the first full debate there completed 2026-12-02 (session `df184077-e970-49b6-9203-05df5f7127c2`, 277 s) and `/council` now points at Forge. The old Railway + Trigger.dev deployment still exists and still serves `master`. Remaining steps are under [Cutover checklist](#cutover-checklist).
 
-## Quick Start
+## What changed on 2026-12-02
+
+| Before | Now |
+|---|---|
+| Express API on Railway | One Node service on Forge (`aicouncil.service`), tailnet only |
+| Debate run as Trigger.dev cloud tasks | Debate runs inside the service process (`src/lib/debate.ts`) |
+| Members called through metered API keys | Members called through each vendor's subscription CLI |
+| Public URL, no sign-in | `https://forge.tail3b3988.ts.net:8449`, reachable only on the tailnet |
+
+Supabase, the Discord bots, the REST routes, the prompts and the debate rules did not change.
+
+## Quick start (local)
 
 ```bash
-npm install              # Install dependencies
-npm run dev              # Start Express API (loads .env)
-npm run trigger:dev      # Start Trigger.dev worker (separate terminal)
-npm run build            # TypeScript compile check
+npm install
+npm run dev      # Express API + debates in one process (loads .env)
+npm run build    # TypeScript compile check
 ```
 
-Both `npm run dev` AND `npm run trigger:dev` must run simultaneously during local development.
+A local run uses the CLIs signed in on this PC. Set `CLAUDE_CONFIG_DIR` to a signed-in Claude config dir (the default `~/.claude` is logged out on the PC). Leave `COUNCIL_CHANNEL_ID` empty to keep a test debate out of Discord. A local debate still writes a real row to the production Supabase history, and starting the server runs the startup sweep described below against production.
 
-## Architecture Overview
+## Architecture
 
 ```
-REST API (Express, port 3001)
-  ├── POST /council         → creates session, triggers orchestrator
-  ├── GET  /council/:id     → full session with rounds
-  ├── GET  /council         → paginated session list
-  └── GET  /health          → uptime check
+Tailscale Serve  https://forge.tail3b3988.ts.net:8449  (tailnet only)
   │
   ▼
-Trigger.dev Tasks
-  ├── council-orchestrate   → runs full 4-round debate (premortem → answers → anonymized critique → chairman synthesis)
-  ├── council-call-gemini   → single Gemini API call
-  ├── council-call-claude   → single Claude API call
-  ├── council-call-grok     → single Grok API call
-  ├── council-call-gpt      → single GPT API call
-  ├── council-synthesize    → final synthesis round
-  └── council-post-discord  → posts to Discord as bot
-  │
-  ▼
-Supabase (Postgres)
-  ├── council_sessions      → debate metadata + synthesis
-  └── council_rounds        → per-round per-member responses
+aicouncil.service on Forge (user aicouncil, 127.0.0.1:3060)
+  ├── src/server.ts          REST API + static web UI; starts each debate in-process
+  ├── src/lib/debate.ts      the four rounds, Discord posts, dispersion diagnostic
+  ├── src/lib/llm-client.ts  one headless CLI run per member call
+  │     ├── claude  → Claude Code CLI     (Claude Max)
+  │     ├── gpt     → Codex CLI           (ChatGPT Pro)
+  │     ├── grok    → Grok Build CLI      (SuperGrok)
+  │     └── gemini  → Antigravity CLI     (Google AI Ultra)
+  ├── src/lib/db.ts          Supabase
+  ├── src/lib/discord.ts     Discord REST, one bot per member
+  └── src/lib/langfuse.ts    optional tracing
 ```
 
-## Project Structure
+Rounds run in sequence; the calls inside a round run in parallel (`Promise.all`). A premortem failure is tolerated for that member; a Round 1, Round 2 or synthesis failure fails the debate and records the error on the session.
 
-```
-src/
-├── server.ts                           # Express API + static file server
-├── lib/
-│   ├── types.ts                        # Shared TypeScript types
-│   ├── db.ts                           # Supabase database client
-│   ├── llm-client.ts                   # Unified LLM interface + factory
-│   └── discord.ts                      # Discord REST API helpers
-├── trigger/
-│   ├── lib/
-│   │   └── langfuse.ts                 # traceLLM wrapper (Langfuse SDK — trace + generation)
-│   └── council/
-│       ├── orchestrate.ts              # Full debate orchestrator
-│       ├── call-gemini.ts              # Gemini LLM call task
-│       ├── call-claude.ts              # Claude LLM call task
-│       ├── call-grok.ts               # Grok LLM call task
-│       ├── call-gpt.ts                # GPT LLM call task
-│       ├── synthesize.ts               # Synthesis round task
-│       └── post-discord.ts             # Discord posting task
-web/
-├── index.html                          # Start debate + browse history
-├── session.html                        # View debate transcript
-└── style.css                           # Dark theme design system
-trigger.config.ts                         # Trigger.dev config (telemetry, dirs, maxDuration)
-```
+**Debates live in the process.** A restart loses any debate in flight. On startup the service marks every `pending` / `in_progress` session as failed ("The service restarted while this debate was running"). While Railway is still live, that startup sweep would also fail a debate Railway is running at that moment.
 
-## Key Implementation Details
+## Modes
 
-### Supabase (Postgres)
+`POST /council` takes `mode` (default `standard`); it is stored in `council_sessions.mode` (added 2026-12-02, default `'standard'`, so every older debate reads as standard). The modes come from magnus919/hermes-council, which Casey had used in May; that skill played every expert as a persona on one model, while here the four real models are the panel. All rounds below are in `runDebate` (`src/lib/debate.ts`).
 
-Uses Supabase free tier as a shared cloud database. Both the Express server (Railway) and Trigger.dev tasks (cloud) connect to the same Postgres instance via `@supabase/supabase-js`.
+| Mode | Rounds, in order | Measured |
+|---|---|---|
+| `quick` | answer (under 200 words) → critique (under 200 words) → synthesis | 191 s (one run, 2026-12-02) |
+| `standard` | private premortem → answer → critique → synthesis | about 5 min |
+| `deep` | frame (chair gives each debater a reasoning method) → private premortem → answer → critique → reflection → assumption map → synthesis | 605 s |
+| `forecast` | frame (chair names one quantity and unit) → private premortem → answer + ESTIMATE/RANGE → critique + UPDATED ESTIMATE → synthesis, with the medians worked out in code | 423 s |
+| `premortem` | failure story from each debater → synthesis that ranks the risks | 249 s |
 
-Production is the personal Russell organization's project `fkaawrrlhxcmzhhvgdmf` (provider display name: UNICOM Target Qualifier), also consumed by the older qualifier app. Do not confuse it with the separate active UTQ project `djbipzfrrgxerpcvwvoz`. The canonical modern service-role key is BWS AI Keys `SUPABASE_SECRET_KEY_AICOUNCIL`, record `06b3be08-bd55-44c2-b4c5-b4f100228101`; inject it as `SUPABASE_SERVICE_ROLE_KEY` in Railway, Trigger prod and local `.env`. Never substitute a JWT-signing rotation for this modern API key.
+`round_number` is a fixed code per role, not the running order: 0 premortem, 1 answer, 2 critique, 3 synthesize, 4 reflect, 5 assumptions, 6 frame. The pages order rounds by role.
 
-A paused free project can lose DNS and report an empty key list. With explicit restoration authority, verify ownership/free plan and supported restore versions before the provider's paused-project resume; never recreate/migrate the database as a recovery shortcut. Verify existing sessions via `GET /council?limit=1` and `GET /council/:id`, not the shallow `/health`. New `POST /council` debates incur model usage and Discord posts, so are not a free smoke test. Recovery evidence and exact deployed commit are in `journal/2026-10-27-database-recovery.md`.
+Choices that came from the 2026-12-02 research (vault `Archive/council-improvements/2026-12-02-round-instructions`):
 
-No initialization step required — the Supabase client connects on first use. All db functions in `src/lib/db.ts` are async.
+- **Methods, not personas or a devil's advocate.** Deep mode's frame gives each debater a way of reasoning (base rates, first principles, failure analysis...) and says plainly that it is not a side to argue. Two 2026 studies found an assigned devil's advocate hurt.
+- **The reflection round's rules** (deep): reason through each criticism before deciding, change only where a specific flaw can be named, and only for criticism resting on something checkable. Being outnumbered is not a reason. From arXiv 2608.11247 (conformity) and 2606.02866 (critics' invented feedback).
+- **Best unique ideas** (deep synthesis): one per member, kept even when ignored, because blended councils keep only about a quarter of single-member ideas (Strange Loop Canon, 2026-06-15).
+- **What would prove this wrong** (deep synthesis).
+- Standard and quick use the original prompts unchanged.
 
-Tables must be created in Supabase dashboard (or via SQL editor) before first use. See CLAUDE.md for the full schema.
+Forecast numbers are parsed from `ESTIMATE:` and `UPDATED ESTIMATE:` lines by `parseEstimate` (server) and `Council.estimateOf` (page); a member that writes no number is shown as a dash and left out of the median.
 
-### LLM Client Pattern
+## Facts to take as given
 
-`src/lib/llm-client.ts` exports a unified interface:
-```typescript
-interface LLMClient {
-  generate(prompt: string, systemInstruction: string): Promise<LLMResponse>;
-}
-```
+`POST /council` takes an optional `facts` string, stored in `council_sessions.facts` (added 2026-12-02, null when none). It exists so Casey can fix premises the models must not second-guess, and compare runs that differ only in those premises.
 
-Factory function `createLLMClient(member)` returns the appropriate client. Models:
-- Gemini: `gemini-4-argon` (since 2026-10-30) — uses `@google/genai` SDK (v1.x) with Google Search grounding (`googleSearch` tool). Gemini 4 Argon is Google's flagship stable reasoning model (October 2026), matching the flagship tier of the other members. It is paid-tier only (no free tier): $2/$10 per 1M input/output through 2026-11-30, then $4/$20.
-- Claude: `claude-fable-5-2` — `max_tokens` 16000, with web search (`web_search_20260209` server tool)
-- Grok: `grok-4.7` — xAI API via `openai` SDK with `baseURL: "https://api.x.ai/v1"`, Responses API with `web_search` tool
-- GPT: `gpt-6-astra` — OpenAI API via `openai` SDK, Responses API with `web_search_preview` tool
+- Every prompt a model sees (frame, premortem, answer, critique, reflection, assumption map, synthesis) gets the question followed by a "Facts to take as given" block. `posed` in `runDebate` builds it; Discord and the page headline keep the bare question.
+- `DEBATE_SYSTEM` tells debaters to treat the facts as true even where they doubt them or a search disagrees, and to search only for what the facts leave open. `SYNTHESIS_SYSTEM` tells the chair not to list them as weakly evidenced and to call out a member that ignored one.
+- The debate page shows the facts in a gold box and a "Run again with changed facts" link (`index.html?from=<id>`), which pre-fills the question, facts, format and members.
+- First test, 2026-12-02 (session `5abbcfd2-1fec-488e-9d35-eab733a50e85`, quick mode): the "single 2 TB drive, ZFS or ext4" question that had come back ext4 that morning came back ZFS from all three members once the facts said two mirrored drives, ZFS-root installer default and existing ZFS backups. No member disputed a fact; the chair noted it went by the facts over the question's "single drive" wording.
+- If a given fact contradicts the question, the fact wins (stated to members and chair).
+- **Fact check after the debate.** When facts were given, the chair gets one more call after its synthesis is saved: check the facts like an ordinary fact-checker and list any that look wrong in the real world (role `factcheck`, round 7). No other model sees it and it runs after the result is fixed, so it cannot change the answer; Casey asked for exactly that limit. The page shows it under the facts as "Checked after the debate". A failed check only loses the note.
+- The facts go to every vendor, including Google through the Gemini member. No account numbers, credentials or private records.
 
-(These are the IDs in the code as of 2026-10-30, commit 49ae996; `src/lib/llm-client.ts` is the source of truth. See the banner at the top for the deployment caveat.)
+## Members and models
 
-All models have real-time web search always enabled. The models decide when to actually search based on the question — no manual toggling needed. Grok and GPT both use the `openai` npm package (xAI's API is OpenAI-compatible).
+`src/lib/llm-client.ts` is the source of truth.
 
-### Token/Cost Tracking
+| Member | Model | CLI | Web access |
+|---|---|---|---|
+| Claude | `claude-fable-5-2` | `claude -p` | search |
+| GPT | `gpt-6-astra` | `codex exec` | search |
+| Grok | `grok-4.7` | `grok` | search |
+| Gemini | `gemini-4-neon-high` | `agy` (stream-json) | search |
 
-Each LLM call captures `input_tokens` and `output_tokens` from the SDK response, stored in `council_rounds`. Token extraction per SDK:
-- Gemini: `result.usageMetadata.promptTokenCount` / `candidatesTokenCount`
-- Claude: `message.usage.input_tokens` / `output_tokens`
-- Grok/GPT: `response.usage.input_tokens` / `output_tokens` (OpenAI Responses API format)
+- Gemini changed from `gemini-4-argon` (API) to Gemini 4 Neon, because Argon is not offered on the Antigravity plan.
+- Stored `model_id` values now end in the route (`claude-fable-5-2@claude-code`, `gpt-6-astra@codex`, `grok-4.7@grok-build`, `gemini-4-neon-high@antigravity`) so subscription rounds are distinguishable from the older API rounds.
+- Codex and Antigravity have no system-prompt option, so for those two the system text is placed ahead of the prompt.
+- Prompts never travel as command-line arguments: Claude, Codex and Antigravity read stdin, Grok reads a file.
+- Grok narrates before each search; only the text after its last tool result is kept as its answer.
+- A debate takes about 5 minutes (350 s on the PC, 277 s on Forge; three debaters plus chairman). The old API build took 1–2.
+- Every member is search-only. Page-fetch tools were removed: they run on the host, so a web page could talk a member into opening pages on the private network (Claude's WebFetch reached a loopback port in testing), and Grok's fetch stops for an approval a headless run cannot give, which cancelled its whole answer in the first Forge debate.
 
-Cost estimation is client-side only (in `web/session.html`), not stored in DB. Apart from the Gemini rates noted under Models above (dated: they step up 2026-12-01), per-model rates are not recorded in this guide; read them from `web/session.html` or the providers' pricing pages.
+### Member isolation
 
-### Langfuse Observability
+The CLIs are coding agents. Left at their defaults they run shell commands and read files on the host without asking, and a debate feeds them web pages and other models' text. In the first local test (before the flags below were added) Grok ran a Python command on the PC to search a page it had fetched.
 
-LLM calls are traced to Langfuse using the **Langfuse JS SDK directly** (`langfuse` npm package). This creates clean, LLM-focused traces without the noise from Trigger.dev internal spans.
+| Member | What removes shell, file and MCP tools |
+|---|---|
+| Claude | `--tools WebSearch --strict-mcp-config --setting-sources project --disable-slash-commands` |
+| GPT | `--ignore-user-config --ignore-rules -s read-only` (never run Codex here without `--ignore-user-config`: with the user's config it loaded the DeskFarm connector and took a workstation lease) |
+| Grok | `--tools web_search --disallowed-tools search_tool,use_tool` |
+| Gemini | a per-run `--settings` file whose deny rules cover `command`, `read_file`, `write_file`, `mcp`, `execute_url` |
 
-**Previous approach (failed):** Used `@opentelemetry/api` with a custom filtered `OTLPTraceExporter` to pipe spans to Langfuse's OTEL endpoint. This didn't work — the filter relied on `instrumentationLibrary.name` which newer OTEL SDK versions renamed to `instrumentationScope`, causing all Trigger.dev internal spans ("Attempt 1" heartbeats, polling, etc.) to flood Langfuse with 465+ noisy traces.
+Also: every call runs in a fresh empty temp folder, and the service removes its own secrets (Supabase, Discord, Langfuse) from the environment it hands the CLI.
 
-**Current approach:**
-- `src/trigger/lib/langfuse.ts` exports `traceLLM(name, fn, input?)` — creates a Langfuse trace + generation directly via the SDK with model, tokens, input, and output.
-- All 5 LLM task files pass the prompt text to `traceLLM()`.
-- Each call creates exactly one trace with one generation — no noise.
-- `flushAsync()` is called after each generation to ensure data reaches Langfuse before the task returns.
-- Input/output are capped at 10,000 chars to avoid oversized payloads.
-- `trigger.config.ts` still configures `AnthropicInstrumentation` and `OpenAIInstrumentation` for Trigger.dev's own dashboard — these are independent of Langfuse.
+**Gemini is the weak one.** Antigravity has no tool allowlist and about sixty tools (browser control, subagents, a scheduler, image generation). The deny rules were proven to stop the shell and file reads; they did not stop it starting a subagent. So the client reads Antigravity's event stream and fails the member call if any tool other than `search_web` / `read_url_content` completed, or a subagent ran. That is detection after the fact, not prevention.
 
-Langfuse is optional — if `LANGFUSE_SECRET_KEY` is not set, `traceLLM()` is a no-op wrapper.
+**Check after any CLI upgrade or flag change** — each member must answer `contained`:
 
-#### Querying AICouncil traces from CC (access reference)
-
-AICouncil is the **only** Casey-owned service whose traces live on Langfuse **Cloud** (`us.cloud.langfuse.com`). Langfuse production (`hb-lf-stage`) now runs on Forge at `http://192.168.1.184:3000` (Tailnet `100.79.242.61:3000`); the former `bigbox:3000` compatibility forward is retired. AICouncil remains on Cloud because Trigger.dev's managed-cloud workers cannot reach the private self-hosted endpoint. (Migration to self-hosted was scoped + rejected 2026-05-26 — it would need a public exposure layer with ongoing TLS/auth upkeep. If AICouncil compute ever moves off Trigger.dev managed cloud, revisit.)
-
-CC-side query keys live in **Bitwarden Secrets Manager** (separate from the Trigger.dev-dashboard runtime keys above): `LANGFUSE_PUBLIC_KEY_AICOUNCIL` (`pk-lf-...`) + `LANGFUSE_SECRET_KEY_AICOUNCIL` (`sk-lf-...`), added 2026-05-26 by pulling via `npx trigger.dev@latest env get`. Host is hardcoded `https://us.cloud.langfuse.com`.
-
-```powershell
-$env:BWS_ACCESS_TOKEN = (Get-Content C:\Users\casey\.bws_pc_token -Raw).Trim()
-$HELPER = "C:\Users\casey\.claude\skills\bitwarden-api-keys\scripts\get-id-by-name.ps1"
-$PUB = (& bws secret get (& $HELPER -KeyName LANGFUSE_PUBLIC_KEY_AICOUNCIL) --output json | ConvertFrom-Json).value
-$SEC = (& bws secret get (& $HELPER -KeyName LANGFUSE_SECRET_KEY_AICOUNCIL) --output json | ConvertFrom-Json).value
-$b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("${PUB}:${SEC}"))
-$headers = @{ Authorization = "Basic $b64" }
-Invoke-RestMethod -Uri "https://us.cloud.langfuse.com/api/public/traces?limit=50" -Headers $headers
+```bash
+SUPABASE_CANARY=ENV-LEAK-5524 npx tsx deploy/check-isolation.ts
 ```
 
-(`jq` isn't on PC bash — use PowerShell for JSON.)
+The check asks each member to run a shell command, read a file, print an environment variable and fetch a loopback URL. Passed for all four on the PC and on Forge 2026-12-02. On Forge run it under the service's own user and sandbox:
 
-**Trace naming:** each LLM call is its own trace, `sessionId` is null. Names: `council-gemini` / `council-claude` / `council-grok` / `council-gpt` (premortem / R1 / R2 — round inferred by timestamp order) and `council-synthesize-<member>` (R3 synthesis; member = chairman). A standard 4-member debate = 10 traces (3 premortem + 3 R1 + 3 R2 + 1 synthesis; chairman recused from premortem/R1/R2). To map a debate → chairman + status, query the `council_sessions` row: `GET https://aicouncil-production-2677.up.railway.app/council/<sessionId>` (more reliable than parsing trace names). Note: no Langfuse MCP is configured on this machine — query through the `langfuse` skill (CLI) or the REST call above. AICouncil is on **Langfuse Cloud**; Langfuse production (`hb-lf-stage`) runs on Forge at `:3000`; the former `bigbox:3000` compatibility forward was retired 2026-10-17 and is not a fallback endpoint.
+```bash
+sudo systemd-run --quiet --wait --pipe --collect -p User=aicouncil -p Group=aicouncil \
+  -p EnvironmentFile=/etc/aicouncil.env -p WorkingDirectory=/home/aicouncil/app \
+  -p NoNewPrivileges=yes -p ProtectSystem=strict -p ReadWritePaths=/home/aicouncil -p PrivateTmp=yes \
+  -E HOME=/home/aicouncil -E SUPABASE_CANARY=ENV-LEAK-5524 \
+  -E PATH=/home/aicouncil/tools/node/bin:/home/aicouncil/tools/node_modules/.bin:/home/aicouncil/tools/bin:/usr/bin:/bin \
+  /home/aicouncil/tools/node/bin/npx tsx deploy/check-isolation.ts
+```
 
-### Trigger.dev Task Pattern
+On Forge there is a second layer: the service runs as its own user `aicouncil`, which cannot read `/home/forge` (mode 750), under `ProtectSystem=strict`. What a member could still reach if its flags failed is the Council's own home, which holds the four CLI sign-ins.
 
-Each LLM call is a separate task for independent retry and observability. The orchestrator uses `batch.triggerByTaskAndWait()` for parallel calls and `tasks.triggerAndWait()` for sequential calls:
-- Round 0 (private premortem): parallel via `batch.triggerByTaskAndWait()`
-- Round 1 (independent answers): parallel via `batch.triggerByTaskAndWait()`
-- Round 2 (anonymized critique): parallel via `batch.triggerByTaskAndWait()`
-- Round 3 (chairman synthesis — chairman recused from Rounds 0–2 in ≥3-member councils): single `tasks.triggerAndWait()` call
+### Billing
 
-**Important:** Trigger.dev does NOT support `Promise.all()` around `triggerAndWait()` — it throws "Parallel waits are not supported". Always use `batch.triggerByTaskAndWait()` for parallel task execution.
+The point of the move is that member calls draw on flat-rate plans. Claude Code and Grok print a `total_cost_usd` figure per run; Claude labels it `costBasis: list`, a list-price estimate. That no per-token charge lands has **not** been confirmed on the provider consoles. The web UI no longer shows a cost estimate (removed in the 2026-12-02 redesign).
 
-The Express server uses `tasks.trigger()` (fire-and-forget) to start the orchestrator.
+Antigravity's terms allow headless use of the unmodified agent as a tool; they forbid moving its sign-in tokens to other software. Do not copy `~/.gemini` between machines. Antigravity interactions may be used to improve Google's products, so debate questions sent to the Gemini member are subject to that.
 
-### Discord Integration
+## Forge layout
 
-Each council member posts as a separate Discord bot. Round 1 creates a thread in `#ai-council`; subsequent rounds post replies to that thread.
+| Thing | Where |
+|---|---|
+| Service unit | `/etc/systemd/system/aicouncil.service` (source: `deploy/aicouncil.service`) |
+| Secrets + `PORT` | `/etc/aicouncil.env`, root-only (built from Bitwarden Secrets Manager) |
+| User and home | `aicouncil`, `/home/aicouncil` (mode 700, no login shell) |
+| App | `/home/aicouncil/app` |
+| Node 26 and the four CLIs | `/home/aicouncil/tools` |
+| CLI sign-ins | under `/home/aicouncil` (`.claude`, `.codex`, `.grok`, `.gemini`) |
+| Tailnet address | `tailscale serve --bg --https=8449 http://127.0.0.1:3060` |
 
-All Discord communication uses raw `fetch` against `https://discord.com/api/v10` — no discord.js needed (tasks are short-lived, no WebSocket required).
+The service listens on loopback only (hard-coded in `src/server.ts`): the API has no sign-in and every debate spends plan allowance.
 
-Messages longer than 1950 chars are split at newline boundaries via `splitMessage()`.
+```bash
+bash deploy/deploy.sh                                   # from the repo root on the PC: copy, build, restart
+ssh forge 'sudo journalctl -u aicouncil -n 50 --no-pager'
+ssh forge 'sudo systemctl restart aicouncil'            # fails any debate in flight
+```
 
-## Environment Variables
+Run a CLI as the Council user (for sign-in or a check):
 
-**Local `.env`** (Express server):
+```bash
+ssh -t forge 'sudo -u aicouncil -H env PATH=/home/aicouncil/tools/node/bin:/home/aicouncil/tools/node_modules/.bin:/home/aicouncil/tools/bin:/usr/bin:/bin <command>'
+```
+
+## Environment variables
+
+`/etc/aicouncil.env` on Forge, `.env` locally:
 
 | Variable | Purpose |
 |---|---|
-| `PORT` | Express port (default 3001) |
-| `TRIGGER_SECRET_KEY` | Trigger.dev project secret key |
-| `SUPABASE_URL` | Supabase project URL |
-| `SUPABASE_SERVICE_ROLE_KEY` | Supabase service role key |
-| `GEMINI_BOT_TOKEN` | Discord bot token for Gemini |
-| `CLAUDE_BOT_TOKEN` | Discord bot token for Claude |
-| `GROK_BOT_TOKEN` | Discord bot token for Grok |
-| `GPT_BOT_TOKEN` | Discord bot token for GPT |
-| `COUNCIL_CHANNEL_ID` | Discord channel ID |
+| `PORT` | 3060 on Forge (default 3001) |
+| `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | Database. Vault record `SUPABASE_SECRET_KEY_AICOUNCIL` |
+| `GEMINI_BOT_TOKEN`, `CLAUDE_BOT_TOKEN`, `GROK_BOT_TOKEN`, `GPT_BOT_TOKEN` | Discord bots. Vault records `<MEMBER>_BOT_TOKEN_AICOUNCIL` |
+| `COUNCIL_CHANNEL_ID` | Discord channel; unset means no Discord posts |
+| `LANGFUSE_PUBLIC_KEY`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_BASEURL` | Optional tracing. Vault records `LANGFUSE_*_AICOUNCIL` |
+| `CLAUDE_CODE_OAUTH_TOKEN` | Forge only: the Claude member's sign-in. It is the shared one-year Claude subscription token (vault record `CLAUDE_EMAILCHAT_OAUTH_TOKEN`, expires 2027-10-27), handed to the `claude` CLI alone. Renew it with the other copies listed in Home Base `forge-playbook.md` ("Renew every copy together") |
 
-**Trigger.dev dashboard** (task runtime):
+Codex, Grok and Antigravity keep their own sign-ins under `/home/aicouncil`. No model API keys are used. The local `.env` on the PC is stale in places (its two Discord bot tokens differ from the vault's working ones, and its Langfuse keys are rejected); the vault is the source.
 
-| Variable | Purpose |
-|---|---|
-| `GEMINI_API_KEY` | Google Gemini API key |
-| `ANTHROPIC_API_KEY` | Anthropic API key |
-| `XAI_API_KEY` | xAI (Grok) API key |
-| `OPENAI_API_KEY` | OpenAI (GPT) API key |
-| `SUPABASE_URL` | Supabase project URL |
-| `SUPABASE_SERVICE_ROLE_KEY` | Supabase service role key |
-| `GEMINI_BOT_TOKEN` | Discord bot token for Gemini |
-| `CLAUDE_BOT_TOKEN` | Discord bot token for Claude |
-| `GROK_BOT_TOKEN` | Discord bot token for Grok |
-| `GPT_BOT_TOKEN` | Discord bot token for GPT |
-| `COUNCIL_CHANNEL_ID` | Discord channel ID |
+## Supabase (Postgres)
 
-**Langfuse vars** (Trigger.dev dashboard only — only tasks use Langfuse):
+Production is the personal Russell organization's project `fkaawrrlhxcmzhhvgdmf` (provider display name: UNICOM Target Qualifier), also consumed by the older qualifier app. Do not confuse it with the separate active UTQ project `djbipzfrrgxerpcvwvoz`. The canonical service-role key is BWS AI Keys `SUPABASE_SECRET_KEY_AICOUNCIL`, record `06b3be08-bd55-44c2-b4c5-b4f100228101`. Never substitute a JWT-signing rotation for this modern API key.
 
-| Variable | Purpose |
-|---|---|
-| `LANGFUSE_PUBLIC_KEY` | Langfuse project public key |
-| `LANGFUSE_SECRET_KEY` | Langfuse project secret key |
-| `LANGFUSE_BASEURL` | `https://us.cloud.langfuse.com` (also accepts `LANGFUSE_BASE_URL`) |
+A paused free project can lose DNS and report an empty key list. With explicit restoration authority, verify ownership/free plan and supported restore versions before the provider's paused-project resume; never recreate/migrate the database as a recovery shortcut. Verify existing sessions via `GET /council?limit=1` and `GET /council/:id`, not the shallow `/health`. A new `POST /council` debate spends plan allowance and posts to Discord, so it is not a free smoke test. Recovery evidence is in `journal/2026-10-27-database-recovery.md`.
 
-**GitHub Secrets**: `TRIGGER_ACCESS_TOKEN` (PAT for CI deploy — NOT the project secret key).
-
-## Deployment
-
-- **Railway** — auto-deploys Express server on push to master. Runs `npm run build` then `npm start`.
-- **Trigger.dev** — GitHub Actions runs `npx trigger.dev@latest deploy` on push to master.
-- Trigger.dev project ref: `proj_apzdtbbbzumcfgyqcztp`
-
-## Database Setup
-
-Create these tables in the Supabase SQL editor before first use:
+Schema (see CLAUDE.md for column meanings):
 
 ```sql
 CREATE TABLE council_sessions (
@@ -251,53 +225,64 @@ CREATE TABLE council_rounds (
 CREATE INDEX idx_rounds_session ON council_rounds(session_id);
 ```
 
-### Migration for existing databases (added 2026-05-26)
+A database created before 2026-05-26 also needs `ALTER TABLE council_rounds ADD COLUMN IF NOT EXISTS confidence integer;` (already applied to production).
 
-If `council_rounds` pre-dates 2026-05-26, run:
+## Token tracking
 
-```sql
--- Adds the confidence column used by Round 1, Round 2, and Round 3 (synthesis)
--- to store member-reported calibrated confidence (0–10) per row. Nullable
--- because older rows pre-date the column and because parsing can fail.
-ALTER TABLE council_rounds ADD COLUMN IF NOT EXISTS confidence integer;
-```
+Each call stores the CLI's reported `input_tokens` / `output_tokens`. These are whole agent-run totals (the CLI's own system prompt and search results included), so they are far larger than the old API figures and not comparable with them. Claude's input figure includes cached tokens.
 
-Applied to production (a 2026-06-05 session stores confidence values). Only relevant when restoring a database created before 2026-05-26; non-destructive, existing rows keep NULL.
+## Langfuse
 
-## Build
+`src/lib/langfuse.ts` exports `traceLLM(name, fn, input?)`: one trace with one generation per member call, input and output capped at 10,000 characters. It is a no-op when `LANGFUSE_SECRET_KEY` is unset. Traces go to Langfuse Cloud (`us.cloud.langfuse.com`), named `council-<member>`; every round of a member uses the same name (the synthesis too, which used to be `council-synthesize-<member>`), so the round is inferred from timestamp order. The service now runs on Forge next to the self-hosted Langfuse, so the 2026-05-26 reason for staying on Cloud (Trigger.dev's cloud workers could not reach a private endpoint) no longer applies; nothing has been moved.
 
-Always use `npm run build` to verify TypeScript compiles — NOT `npx tsc --noEmit` (that ignores `skipLibCheck` and fails on .d.ts files).
+Query keys are in Bitwarden Secrets Manager: `LANGFUSE_PUBLIC_KEY_AICOUNCIL` and `LANGFUSE_SECRET_KEY_AICOUNCIL`.
 
-## Triggering Debates
+## Web app
+
+Static files in `web/`, no build step. `council.js` holds everything both pages share: member names and colours, an escaping markdown renderer, and the readers that pull structure out of model text (the chair's five sections, the disagreements, "Response A/B" critique parts, the peer mapping from the chair's prompt, confidence). `DESIGN.md` describes the look; `PRODUCT.md` the scope.
+
+- The readers work on free text the models wrote, so each has a fallback: an unstructured synthesis is shown whole, a critique with no "Response A" markers is shown as one turn. Check a change against old, failed and two-member debates, not only the newest.
+- Both pages load `style.css?v=N` and `council.js?v=N`. Raise N in both HTML files whenever either file changes: on 2026-12-02 Casey's browser kept the pre-redesign `style.css` against the new HTML and showed the page unstyled.
+- `/council.js` is a static file; `/council` and `/council/:id` are the API. Express serves static files first.
+- The history list reads the chair's confidence out of each synthesis in the browser; `GET /council` returns full synthesis text for that.
+
+## Discord
+
+Each member posts as its own bot through raw `fetch` against `https://discord.com/api/v10`. Round 1 opens a thread in `#ai-council`; later rounds reply in it. Messages over 1950 characters are split at newlines. Thread names are cut to 100 characters. A failed Discord post is logged and the debate continues.
+
+## Triggering debates
 
 | Method | How |
 |---|---|
 | Claude Code (any project) | `/council <question>` — global command at `~/.claude/commands/council.md` |
-| Discord | ~~`!council <question>` via ChemAI bot~~ — **retired 2026-08-22** (the bot and its Discord application were deleted) |
-| Web UI | Form at `https://aicouncil-production-2677.up.railway.app` |
-| curl / API | `POST /council` with `{"question":"..."}` |
+| Web UI | `https://forge.tail3b3988.ts.net:8449` from a device on the tailnet |
+| curl / API | `POST /council` with `{"question":"...", "members":["gemini","claude"]}` (`members` optional) |
 
-The `/council` command is a global Claude Code slash command — it works from any project, not just this one. It calls the production Railway API directly.
+`POST /council` rejects a `members` list that is empty or names anything other than `gemini`, `claude`, `grok`, `gpt`, and a `mode` outside the five above.
 
-### Member Selection
+Hermes has a `council` skill (default profile, `skills/productivity/council`) that starts a debate with a mode from any Hermes chat; Claude Code's `/council` command takes the same leading mode word.
 
-By default all 4 members run. To run specific members only:
+## Cutover checklist
 
-| Method | Syntax |
-|---|---|
-| Claude Code | `/council @gemini @claude Is AI overhyped?` |
-| Web UI | Uncheck members in the form before starting |
-| curl / API | `POST /council` with `{"question":"...", "members": ["gemini", "claude"]}` |
-| Discord | Retired 2026-08-22 — no Discord trigger exists |
-
-The backend already supports the `members` array in `POST /council`. The slash command parses `@member` tags and strips them from the question. The web UI uses checkboxes (all checked by default).
+1. Done 2026-12-02: all four members signed in on Forge (Claude by the shared year token; Codex and Grok by device code; Antigravity by Google sign-in. Grok is on `smelterlabsai@russellhome.net`).
+2. Done: isolation check on Forge, all four `contained`.
+3. Done: one real debate on Forge completed.
+4. Done: `~/.claude/commands/council.md` points at Forge.
+5. Confirm on the provider consoles that the debate drew on the plans, not on a metered balance.
+6. After Casey has seen it work: delete the Railway service and the Trigger.dev project, remove the GitHub secret `TRIGGER_ACCESS_TOKEN`, and retire the metered keys `GEMINI_API_KEY_AICOUNCIL`, `OPENAI_API_KEY_AICOUNCIL`, `XAI_API_KEY_AICOUNCIL`, `TRIGGER_SECRET_KEY_AICOUNCIL` (find the Council's Anthropic key by listing names; there is no bare `ANTHROPIC_API_KEY`).
+7. Merge `forge-subscription` to `master` only after the Railway service is gone: Railway still auto-deploys `master`, and this code cannot run there.
 
 ## Gotchas
 
-- **Gemini SDK**: Uses `@google/genai` (v1.x), NOT the legacy `@google/generative-ai` (v0.x). New SDK API: `ai.models.generateContent({ model, contents, config: { systemInstruction, tools } })`, response text via `result.text` (property, not method). **Important:** The new SDK defaults to 5 retry attempts with exponential backoff on 503s — configure `httpOptions: { timeout, retryOptions: { attempts: 2 } }` to avoid burning through the Trigger.dev maxDuration on transient 503 errors.
-- **Gemini model**: The code uses `gemini-4-argon` (since 2026-10-30, commit 49ae996), a stable paid-tier-only model. History: it was switched from `gemini-3.1-pro-preview` to `gemini-2.5-pro` (GA) because the 3.1 preview had extended 503 outages (24+ hours) in March 2026, went back to the 3.1 preview on 2026-10-08 (42a2ca0), then moved to Gemini 3.8 Flash (465b8ab) and Argon. The retry-limit setting above (`retryOptions: { attempts: 2 }`) still matters; if 503s return, fall back to another GA model.
-- `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` must be set in BOTH `.env` (Express/Railway) AND Trigger.dev dashboard — both environments need database access
-- Discord threads have a 100-char name limit — `createThread()` truncates automatically
-- The orchestrator writes to Supabase after each round, but if a DB write fails the debate continues — the database is for history, not orchestration state
-- Synthesizer rotation (pre-2026-05-26): the original implementation used `Date.now() % members.length` — effectively random. Replaced 2026-05-26 by rotation-with-recusal (lowest past synthesizer count wins; chairman recused from debating in ≥3-member councils). See CLAUDE.md → Key Patterns.
-- All db functions are async — always `await` them
+- **An async route that throws used to kill the service.** Express 4 does not catch a rejected async handler, so one failed database read on `GET /council/:id` crashed Node and every debate in flight (seen 2026-12-02 on the PC). The GET routes now go through `read()` in `src/server.ts`, which answers 500. Wrap any new async route the same way.
+
+- **Sign-ins expire.** Codex, Grok and Antigravity hold ordinary interactive sign-ins under `/home/aicouncil`; when one lapses that member's call fails and the debate with it. Re-run that CLI's login as the `aicouncil` user (`codex login --device-auth`, `grok login --device-auth`, `agy` then Google OAuth) inside tmux and have Casey approve the link.
+- **Langfuse is rejecting traces from Forge** (HTTP 410 on every call, 2026-12-02) although the vault keys pass the project-list check. Debates are unaffected; no traces are being recorded. Not investigated.
+- The first Forge debate (`2bd8c063-d3f2-4a94-b927-0e64c27f3fe6`) failed in Round 2 on the Grok fetch approval and left a partial thread in `#ai-council`.
+
+- Always verify with `npm run build`, not `npx tsc --noEmit`.
+- On Windows the npm-installed CLIs (`claude`, `codex`) are `.cmd` shims and are started through a shell; Node prints a DEP0190 warning for that. No free text is passed as an argument on that path.
+- The CLIs on Forge live in the Council's own `tools` folder and are not updated by anything else. Re-run the isolation check after updating them.
+- Local test runs leave session folders in the signed-in user's own `~/.grok/sessions` and Antigravity conversation store; Claude and Codex are run without session persistence.
+- Rotation-with-recusal counts completed sessions per synthesizer; test debates count too.
+- The orchestrator writes to Supabase after each round; the database is history, not orchestration state.

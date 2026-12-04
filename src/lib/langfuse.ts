@@ -1,5 +1,5 @@
 import { Langfuse } from "langfuse";
-import { LLMResponse } from "../../lib/llm-client";
+import { LLMResponse } from "./llm-client";
 
 // Singleton — auto-reads LANGFUSE_PUBLIC_KEY, LANGFUSE_SECRET_KEY, LANGFUSE_BASEURL env vars
 let langfuse: Langfuse | null = null;

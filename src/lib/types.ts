@@ -2,7 +2,21 @@ export type CouncilMember = "gemini" | "claude" | "grok" | "gpt";
 
 export type SessionStatus = "pending" | "in_progress" | "completed" | "failed";
 
-export type RoundRole = "premortem" | "answer" | "critique" | "synthesize";
+// How much debate to run. standard is the original flow; see TECHNICAL-GUIDE -> Modes.
+export const MODES = ["quick", "standard", "deep", "forecast", "premortem"] as const;
+export type CouncilMode = (typeof MODES)[number];
+
+// round_number is a fixed code per role, not the running order:
+// 0 premortem, 1 answer, 2 critique, 3 synthesize, 4 reflect, 5 assumptions, 6 frame, 7 factcheck.
+export type RoundRole =
+  | "premortem"
+  | "answer"
+  | "critique"
+  | "synthesize"
+  | "reflect"
+  | "assumptions"
+  | "frame"
+  | "factcheck";
 
 export interface CouncilSession {
   id: string;
@@ -10,6 +24,8 @@ export interface CouncilSession {
   question: string;
   status: SessionStatus;
   members: string; // JSON array, e.g. '["gemini","claude"]'
+  mode: CouncilMode;
+  facts: string | null; // Casey's facts to take as given; null when none
   synthesizer: string | null;
   synthesis: string | null;
   total_duration_ms: number | null;
